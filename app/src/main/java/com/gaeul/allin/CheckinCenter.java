@@ -408,7 +408,7 @@ final class CheckinCenter implements AutoCloseable {
                 .put("fingerprint",result.optString("fingerprint",fp));
         for(String field:new String[]{"outcome","verified","reused","actionAt","actionAutomatic","at"})if(result.has(field))r.put(field,result.opt(field));
         String note;
-        if(confirmed(result))note=result.optBoolean("reused")?"本次无需重复领取，沿用此前已确认结果。":"claimed".equals(result.optString("outcome"))?("raccoon".equals(provider)?"本次核验发现新增奖励账单，以官方记录为准。":"本次官方已确认新增领取。"):"本次已确认今日状态；未确认新增奖励数额。";
+        if(confirmed(result))note=result.optBoolean("reused")?"本次无需重复领取，沿用此前已确认结果。":"claimed".equals(result.optString("outcome"))?("raccoon".equals(provider)?"本次核验发现新增奖励账单，以官方记录为准。":"本次官方已确认新增领取。"):(result.opt("credit") instanceof Number?"本次已确认今日状态与奖励数额。":"本次已确认今日状态；未确认新增奖励数额。");
         else if("available".equals(result.optString("outcome")))note="本次仅确认每日额度信息，不计作新签到奖励。";
         else note=result.optBoolean("reused")?"本次未重复领取，仍需核对官方状态。":"本次尚未取得成功确认，请查看账号反馈。";
         return r.put("message",note);
