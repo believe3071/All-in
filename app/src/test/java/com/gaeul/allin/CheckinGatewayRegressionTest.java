@@ -3,6 +3,7 @@ package com.gaeul.allin;
 import com.gaeul.allin.json.*;
 import fi.iki.elonen.NanoHTTPD;
 import java.nio.file.*;
+import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -37,6 +38,52 @@ public final class CheckinGatewayRegressionTest {
             JSONObject disk=new JSONObject(Files.readString(dir.resolve("config.json")));check(disk.getJSONObject("checkin").getJSONObject("records").length()==1,"durable daily record");
             check(disk.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("access").equals("fixture-one"),"no account credential mutation");
         } finally {release.countDown();server.stop();Files.deleteIfExists(dir.resolve("config.json"));Files.deleteIfExists(dir);}
+        internationalCheckin();
         System.out.println("CheckinGatewayRegressionTest PASS: "+checks+" checks");
+    }
+    static void internationalCheckin()throws Exception {
+        Path dir=Files.createTempDirectory("checkin-intl-gateway-");
+        JSONObject account=WorkBuddyAllowanceRegressionTest.account("ai").put("domain","www.workbuddy.ai");
+        JSONObject provider=new JSONObject().put("id","workbuddy-ai").put("enabled",true)
+                .put("accounts",new JSONArray().put(account)).put("models",new JSONArray());
+        JSONObject cfg=new JSONObject().put("setup",new JSONObject().put("done",true))
+                .put("server",new JSONObject().put("authKey","fixture-inference"))
+                .put("providers",new JSONArray().put(provider));
+        GatewayServer server=RoutingSetupOfflineTest.server(cfg);
+        ResponsesGatewayOfflineTest.set(server,"configFile",dir.resolve("config.json").toFile());
+        List<String> urls=Collections.synchronizedList(new ArrayList<String>());
+        List<String> products=Collections.synchronizedList(new ArrayList<String>());
+        server.setVendorConnectionsForTests(url->{
+            urls.add(url);
+            try {
+                JSONObject body=url.endsWith(WorkBuddyCheckin.STATUS)
+                        ? new JSONObject().put("code",0).put("data",new JSONObject().put("active",true).put("today_checked_in",false))
+                        : new JSONObject().put("code",0).put("data",new JSONObject().put("credit",25));
+                return new WorkBuddyCheckinRegressionTest.Conn(url,body){
+                    @Override public void setRequestProperty(String k,String v){
+                        if("X-Client-Product".equals(k))products.add(v);
+                        super.setRequestProperty(k,v);
+                    }
+                };
+            } catch(Exception e){throw new java.io.IOException(e);}
+        });
+        try {
+            JSONObject view=result(server,"/api/checkin/status","GET","");
+            check(view.getInt("supported")==1&&"workbuddy-ai".equals(view.getJSONArray("accounts").getJSONObject(0).getString("provider")),
+                    "international OAuth account appears in checkin center");
+            JSONObject reconciled=result(server,"/api/checkin/reconcile","POST","{\"provider\":\"workbuddy-ai\",\"accountId\":\"ai\"}");
+            check("idle".equals(reconciled.getJSONObject("result").getString("outcome")),"international status read reaches workbuddy.ai");
+            JSONObject accepted=result(server,"/api/checkin/run","POST","{\"provider\":\"workbuddy-ai\",\"accountId\":\"ai\"}");
+            check(accepted.getBoolean("accepted"),"international manual checkin accepted");
+            long until=System.nanoTime()+3000000000L;
+            do {view=result(server,"/api/checkin/status","GET","");if(!view.getBoolean("running"))break;Thread.sleep(10);}while(System.nanoTime()<until);
+            check(!view.getBoolean("running")&&view.getInt("completed")==1,"international claim recorded as completed");
+            check(view.getJSONArray("accounts").getJSONObject(0).getInt("credit")==25,"international reward displayed");
+            check(!urls.isEmpty()&&urls.stream().allMatch(u->u.startsWith("https://www.workbuddy.ai/v2/billing/meter/")),
+                    "all international checkin calls stay on fixed workbuddy.ai origin");
+            check(!products.isEmpty()&&products.stream().allMatch("workbuddy-ai"::equals),"international client identity header sent");
+            JSONObject disk=new JSONObject(Files.readString(dir.resolve("config.json")));
+            check(disk.getJSONObject("checkin").getJSONObject("records").length()==1,"international daily fence persisted");
+        } finally {server.stop();Files.deleteIfExists(dir.resolve("config.json"));Files.deleteIfExists(dir);}
     }
 }

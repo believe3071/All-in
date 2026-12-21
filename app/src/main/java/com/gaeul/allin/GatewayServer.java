@@ -4101,7 +4101,7 @@ public class GatewayServer extends NanoHTTPD {
         synchronized(this){checkinNetwork=NetworkPolicy.parse(networkFromConfig(configJson));}
         try(NetworkPolicy.Scope scope=NetworkPolicy.use(checkinNetwork)) {
             String id=account.optString("id");
-            if("workbuddy".equals(provider)) {
+            if("workbuddy".equals(provider) || "workbuddy-ai".equals(provider)) {
                 JSONObject fresh=ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN);
                 return WorkBuddyCheckin.checkin(provider,fresh,this::openVendorConnection);
             }
@@ -4149,7 +4149,7 @@ public class GatewayServer extends NanoHTTPD {
         try(NetworkPolicy.Scope scope=NetworkPolicy.use(network)){
             String id=account.optString("id");CheckinEvidence.query();
             if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.status(account,System.currentTimeMillis(),this::openVendorConnection);
-            if("workbuddy".equals(provider))return WorkBuddyCheckin.status(provider,ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN),this::openVendorConnection);
+            if("workbuddy".equals(provider) || "workbuddy-ai".equals(provider))return WorkBuddyCheckin.status(provider,ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN),this::openVendorConnection);
             if("raccoon".equals(provider)){JSONObject fresh=ensureRaccoonToken(id,null,0);if(fresh==null)throw new IOException("account unavailable");return raccoonApi(id,storedAccess(fresh)).checkinStatus(System.currentTimeMillis());}
             if("trae-cn".equals(provider)){
                 JSONObject r=traeControl().api("/api/trae/checkin-status",Collections.singletonMap("accountId",id),new JSONObject()),status=r.optJSONObject("status");

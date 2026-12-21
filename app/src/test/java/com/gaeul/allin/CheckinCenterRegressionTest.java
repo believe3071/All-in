@@ -58,7 +58,10 @@ public final class CheckinCenterRegressionTest {
             check(CheckinCenter.eligible(provider,sample),"eligible supported provider "+provider);
         }
         check(!CheckinCenter.enabled(config("zcode",account("x")),"zcode"),"gift claims not default automatic checkin");
-        check(!CheckinCenter.eligible("workbuddy-ai",account("x")),"AI build no checkin");check(!CheckinCenter.eligible("workbuddy",account("x").put("type","api")),"API key has no daily claim");
+        check(CheckinCenter.eligible("workbuddy-ai",account("x").put("domain","www.workbuddy.ai")),"AI personal OAuth supports daily checkin");
+        check(!CheckinCenter.eligible("workbuddy-ai",account("x").put("type","api")),"AI API key has no daily claim");
+        check(!CheckinCenter.eligible("workbuddy-ai",account("x").put("enterpriseId","corp-1")),"AI enterprise account has no daily claim");
+        check(!CheckinCenter.eligible("workbuddy",account("x").put("type","api")),"API key has no daily claim");
         Host inactive=new Host(config("workbuddy",account("a")));AtomicInteger calls=new AtomicInteger();
         try(CheckinCenter c=new CheckinCenter(inactive,(p,a)->{calls.incrementAndGet();return new JSONObject().put("outcome","inactive");})) {c.runOne("workbuddy","a",true);c.runOne("workbuddy","a",false);check(calls.get()==1,"inactive activity is not hammered");check(c.snapshot().getInt("completed")==0,"inactive is not success");}
     }
