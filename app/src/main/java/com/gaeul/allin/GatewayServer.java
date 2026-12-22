@@ -24273,7 +24273,7 @@ public class GatewayServer extends NanoHTTPD {
      * Trae CN web (www.trae.cn /api/remote/v1) SOLO agent chat: create a chat
      * session with the OpenAI messages flattened into one query, then stream the
      * task events through the classic TraeStream decoder (see TraeWeb.EventStream).
-     * Enabled unless config breaks the "traeWeb" switch; tests keep traeTestOrigin.
+     * Opt-in only: config "traeWeb": true. Default is the direct llm_utils_chat path (fast; multi-account rotation handles 4011).
      */
     private Attempt forwardTraeWeb(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                    PrivacyMasker.Session mask,ContextGuard.Result guard) {
@@ -24361,7 +24361,7 @@ public class GatewayServer extends NanoHTTPD {
         JSONArray rejections=new JSONArray();
         try {
             if(target.account==null) throw new IOException("account missing");
-            if(traeTestOrigin==null && configJson.optBoolean("traeWeb", true)) {
+            if(traeTestOrigin==null && configJson.optBoolean("traeWeb", false)) {
                 Attempt web=forwardTraeWeb(target,payload,stream,requested,mask,guard);
                 if(web!=null) return web;
             }
