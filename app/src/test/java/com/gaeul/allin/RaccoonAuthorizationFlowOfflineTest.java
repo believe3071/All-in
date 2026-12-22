@@ -25,7 +25,7 @@ public final class RaccoonAuthorizationFlowOfflineTest {
         });
         try {
             URI authorize = new URI(flow.authorizeUrl());
-            check(authorize.getScheme().equals("https") && authorize.getHost().equals("xiaohuanxiong.com")
+            check(authorize.getScheme().equals("https") && authorize.getHost().equals("www.xiaohuanxiong.com")
                     && authorize.getPath().equals("/code/authorize"), "official authorize origin/path");
             String query = authorize.getRawQuery();
             check(query.contains("login_source=desktop") && query.contains("appname=")

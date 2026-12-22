@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "minimumEngineVersion": 1,
-  "ruleVersion": "2.0.1",
+  "ruleVersion": "2.0.2",
   "rules": [
     {
       "id": "workbuddy-headers",
@@ -39,11 +39,25 @@
       "id": "raccoon-headers",
       "provider": "raccoon",
       "protocol": "openai",
-      "origin": "https://xiaohuanxiong.com",
+      "origin": "https://www.xiaohuanxiong.com",
       "path": "/api/web/llm/v2/chat/completions",
       "headers": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "text/event-stream, application/json"
+        "User-Agent": "AsyncOpenAI/Python 2.8.0",
+        "Accept": "application/json",
+        "X-Stainless-Lang": "python",
+        "X-Stainless-Package-Version": "2.8.0",
+        "X-Stainless-OS": "MacOS",
+        "X-Stainless-Arch": "arm64",
+        "X-Stainless-Runtime": "CPython",
+        "X-Stainless-Runtime-Version": "3.12.13",
+        "X-Stainless-Async": "async:asyncio",
+        "x-stainless-retry-count": "0",
+        "x-stainless-read-timeout": "1200.0",
+        "x-client-name": "@raccoon/office-desktop",
+        "x-client-platform": "desktop-macos-arm64",
+        "x-client-version": "v1.3.0",
+        "x-client-channel": "official",
+        "x-client-os-version": "14.0.0"
       }
     }
   ]

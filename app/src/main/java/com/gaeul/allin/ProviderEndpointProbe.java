@@ -34,9 +34,9 @@ public final class ProviderEndpointProbe {
         new Endpoint("auth", "认证服务", "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI", "OPTIONS"),
         new Endpoint("api", "模型 API", "https://copilot.tencent.com/v2/chat/completions", "OPTIONS") };
     private static final Endpoint[] RACCOON = {
-        new Endpoint("website", "网页入口", "https://xiaohuanxiong.com/", "GET"),
-        new Endpoint("auth", "登录后服务（模型目录，非独立认证验证）", "https://xiaohuanxiong.com/api/web/llm/v2/model_catalog", "GET"),
-        new Endpoint("api", "模型 API", "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions", "OPTIONS") };
+        new Endpoint("website", "网页入口", "https://www.xiaohuanxiong.com/", "GET"),
+        new Endpoint("auth", "登录后服务（模型目录，非独立认证验证）", "https://www.xiaohuanxiong.com/api/web/llm/v2/model_catalog", "GET"),
+        new Endpoint("api", "模型 API", "https://www.xiaohuanxiong.com/api/web/llm/v2/chat/completions", "OPTIONS") };
     private static final Map<String, Endpoint[]> CATALOG;
     private static final Map<String, AtomicBoolean> BUSY;
     static {

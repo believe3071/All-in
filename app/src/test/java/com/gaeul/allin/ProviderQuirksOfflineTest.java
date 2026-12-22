@@ -47,23 +47,23 @@ public class ProviderQuirksOfflineTest {
     public static void main(String[] args)throws Exception {
         byte[] b=Files.readAllBytes(Paths.get(args.length==0?(Files.exists(Paths.get("src/main/assets/default_quirks.json"))?"src/main/assets/default_quirks.json":"app/src/main/assets/default_quirks.json"):args[0])); String s=new String(b,StandardCharsets.UTF_8);
         // ---- v1 baseline: the shipped asset and every previously signed shape ----
-        ProviderQuirks.Snapshot q=ProviderQuirks.parse(b); check(q.ruleCount()==3 && q.ruleVersion.equals("2.0.1"));
+        ProviderQuirks.Snapshot q=ProviderQuirks.parse(b); check(q.ruleCount()==3 && q.ruleVersion.equals("2.0.2"));
         check(q.schemaVersion==1 && q.engineVersion==2 && q.minimumEngineVersion==1);
         String url=WB_CHAT;
         Map<String,String> h=q.headers("workbuddy","openai",url); check(h.size()==7 && h.get("X-Product").equals("SaaS"));
         check(!h.containsKey("X-Conversation-ID"));
         check("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0".equals(h.get("User-Agent")));
         check("WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0".equals(q.headers("workbuddy-ai","openai","https://www.workbuddy.ai/v2/chat/completions").get("User-Agent")));
-        String legacy=s.replace("2.0.1","1.0.1").replace("\"X-Agent-Type\": \"main\"", "\"X-Conversation-ID\": \"00000000-0000-0000-0000-000000000000\", \"X-Agent-Type\": \"main\"");
+        String legacy=s.replace("2.0.2","1.0.1").replace("\"X-Agent-Type\": \"main\"", "\"X-Conversation-ID\": \"00000000-0000-0000-0000-000000000000\", \"X-Agent-Type\": \"main\"");
         check(ProviderQuirks.parse(legacy.getBytes(StandardCharsets.UTF_8)).headers("workbuddy","openai",url).containsKey("X-Conversation-ID"));
         reject(s.replace("\"X-Product\": \"SaaS\",", ""));
         reject(s.replace("\"X-Product\": \"SaaS\"", "\"X-Product\": \"SaaS\", \"Accept\": \"application/json\""));
         try{h.put("X-Product","bad");throw new AssertionError();}catch(UnsupportedOperationException expected){}
         ProviderQuirks.Snapshot changed=ProviderQuirks.parse(s.replace("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0","CLI/test-static").getBytes(StandardCharsets.UTF_8));
         check("CLI/test-static".equals(changed.headers("workbuddy","openai",url).get("User-Agent")));
-        reject(s.replace("2.0.1","made-up"));
+        reject(s.replace("2.0.2","made-up"));
         check(q.headers("workbuddy-ai","openai","https://www.workbuddy.ai/v2/chat/completions").size()==7);
-        check(q.headers("raccoon","openai","https://xiaohuanxiong.com/api/web/llm/v2/chat/completions").size()==2);
+        check(q.headers("raccoon","openai","https://www.xiaohuanxiong.com/api/web/llm/v2/chat/completions").size()==16);
         for(String u:Arrays.asList(url+"?a=1",url+"/", "http://copilot.tencent.com/v2/chat/completions", "https://copilot.tencent.com.evil/v2/chat/completions", "https://user@copilot.tencent.com/v2/chat/completions", "https://copilot.tencent.com:444/v2/chat/completions")) check(q.headers("workbuddy","openai",u).isEmpty());
         check(q.headers("workbuddy-extra","openai",url).isEmpty()); check(q.headers("workbuddy","anthropic",url).isEmpty());
         reject(s.replace("\"schemaVersion\": 1","\"schemaVersion\": 2"));
@@ -134,11 +134,11 @@ public class ProviderQuirksOfflineTest {
         // Raccoon stays all-or-nothing: the gateway's fallback for that binding is keyed on the
         // rule map being empty, so a partial rule would suppress it and leave the rest of the
         // fingerprint at the JDK default. Both names, or no rule, exactly as in v1.
-        reject(doc("2",rule("r-sub","raccoon","openai","https://xiaohuanxiong.com","/api/web/llm/v2/chat/completions","{\"Accept\":\"text/event-stream\"}")));
-        reject(doc("2",rule("r-sub","raccoon","openai","https://xiaohuanxiong.com","/api/web/llm/v2/chat/completions","{\"User-Agent\":\"Mozilla/5.0\"}")));
-        check(ProviderQuirks.parse(doc("2",rule("r-all","raccoon","openai","https://xiaohuanxiong.com","/api/web/llm/v2/chat/completions",
-                "{\"User-Agent\":\"Mozilla/5.0\",\"Accept\":\"text/event-stream\"}")).getBytes(StandardCharsets.UTF_8))
-                .headers("raccoon","openai","https://xiaohuanxiong.com/api/web/llm/v2/chat/completions").size()==2);
+        reject(doc("2",rule("r-sub","raccoon","openai","https://www.xiaohuanxiong.com","/api/web/llm/v2/chat/completions","{\"Accept\":\"text/event-stream\"}")));
+        reject(doc("2",rule("r-sub","raccoon","openai","https://www.xiaohuanxiong.com","/api/web/llm/v2/chat/completions","{\"User-Agent\":\"Mozilla/5.0\"}")));
+        check(ProviderQuirks.parse(doc("2",rule("r-all","raccoon","openai","https://www.xiaohuanxiong.com","/api/web/llm/v2/chat/completions",
+                "{\"User-Agent\":\"AsyncOpenAI/Python 2.8.0\",\"Accept\":\"application/json\",\"X-Stainless-Lang\":\"python\",\"X-Stainless-Package-Version\":\"2.8.0\",\"X-Stainless-OS\":\"MacOS\",\"X-Stainless-Arch\":\"arm64\",\"X-Stainless-Runtime\":\"CPython\",\"X-Stainless-Runtime-Version\":\"3.12.13\",\"X-Stainless-Async\":\"async:asyncio\",\"x-stainless-retry-count\":\"0\",\"x-stainless-read-timeout\":\"1200.0\",\"x-client-name\":\"@raccoon/office-desktop\",\"x-client-platform\":\"desktop-macos-arm64\",\"x-client-version\":\"v1.3.0\",\"x-client-channel\":\"official\",\"x-client-os-version\":\"14.0.0\"}")).getBytes(StandardCharsets.UTF_8))
+                .headers("raccoon","openai","https://www.xiaohuanxiong.com/api/web/llm/v2/chat/completions").size()==16);
         // ---- structure, uniqueness, and bounds ----
         reject(doc("2",nativeRule("dup",NATIVE_ALL)+","+nativeRule("dup",NATIVE_ALL)));
         reject(doc("2",nativeRule("dupA",NATIVE_ALL)+","+nativeRule("dupB",NATIVE_ALL)));
@@ -297,7 +297,7 @@ public class ProviderQuirksOfflineTest {
                     CHAT_ALL.substring(0,CHAT_ALL.length()-1)+",\""+name+"\":\"v\"}")));
         reject(doc("1",chat("c-v1-sub","{\"User-Agent\":\"A\"}")));
         // raccoon is unchanged at both engine versions: both names, or no rule
-        reject(doc("2",rule("r-sub2","raccoon","openai","https://xiaohuanxiong.com",
+        reject(doc("2",rule("r-sub2","raccoon","openai","https://www.xiaohuanxiong.com",
                 "/api/web/llm/v2/chat/completions","{\"Accept\":\"text/event-stream\"}")));
         // the value space is shared: the new names cannot smuggle interpolation or controls
         reject(doc("2",chat("c-x1",CHAT_ALL_V2.replace("\"js\"","\"${lang}\""))));

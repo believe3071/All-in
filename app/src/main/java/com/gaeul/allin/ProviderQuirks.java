@@ -73,7 +73,12 @@ final class ProviderQuirks {
      */
     private static final Set<String> CHAT_HEADERS_V1 = names("User-Agent", "X-Requested-With", "X-Product",
             "X-Agent-Intent", "X-Agent-Purpose", "X-Agent-Type", "X-Auth-Refresh-Source");
-    private static final Set<String> RACCOON_HEADERS = names("User-Agent", "Accept");
+    private static final Set<String> RACCOON_HEADERS = names("User-Agent", "Accept",
+            "X-Stainless-Lang", "X-Stainless-Package-Version", "X-Stainless-OS", "X-Stainless-Arch",
+            "X-Stainless-Runtime", "X-Stainless-Runtime-Version", "X-Stainless-Async",
+            "x-stainless-retry-count", "x-stainless-read-timeout",
+            "x-client-name", "x-client-platform", "x-client-version", "x-client-channel",
+            "x-client-os-version");
     /** The native Messages vocabulary as engine 2 first shipped it; frozen for the same reason. */
     private static final Set<String> NATIVE_HEADERS_V1 = names("User-Agent", "X-Requested-With", "X-Product",
             "X-IDE-Type", "X-IDE-Name", "X-IDE-Version", "X-Agent-Intent", "X-Agent-Purpose",
@@ -152,7 +157,7 @@ final class ProviderQuirks {
     private static final List<Binding> BINDINGS = Collections.unmodifiableList(Arrays.asList(
             new Binding("workbuddy", "openai", "https://copilot.tencent.com", "/v2/chat/completions", 1, CHAT_HEADERS_V1, CHAT_HEADERS, true, true),
             new Binding("workbuddy-ai", "openai", "https://www.workbuddy.ai", "/v2/chat/completions", 1, CHAT_HEADERS_V1, CHAT_HEADERS, true, true),
-            new Binding("raccoon", "openai", "https://xiaohuanxiong.com", "/api/web/llm/v2/chat/completions", 1, RACCOON_HEADERS, RACCOON_HEADERS, false, false),
+            new Binding("raccoon", "openai", "https://www.xiaohuanxiong.com", "/api/web/llm/v2/chat/completions", 1, RACCOON_HEADERS, RACCOON_HEADERS, false, false),
             // Engine 2 only: the CN native Messages route. The protocol identity is "anthropic"
             // because that is the row the gateway actually consults for this destination —
             // GatewayServer.nativeMessagesQuirkHeaders looks this exact tuple up before the first

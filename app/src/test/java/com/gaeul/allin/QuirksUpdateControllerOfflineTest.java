@@ -102,7 +102,7 @@ public final class QuirksUpdateControllerOfflineTest {
     check(c.check().result.equals("busy"));
     check(fetches.get()==1);
   }
-  check(c.snapshot().ruleVersion.equals("2.0.1")&&c.snapshot().source.equals("builtin"));
+  check(c.snapshot().ruleVersion.equals("2.0.2")&&c.snapshot().source.equals("builtin"));
   check(!dir.resolve("guard").toFile().isFile());
   release.countDown();
   check(closed.await(5,TimeUnit.SECONDS));
@@ -136,7 +136,7 @@ public final class QuirksUpdateControllerOfflineTest {
   check(c.snapshot().source.equals("builtin")&&!cache.toFile().isFile());
   check(closed.await(5,TimeUnit.SECONDS));          /* the worker has left download() */
   check("timeout".equals(c.status().result));
-  check(c.snapshot().ruleVersion.equals("2.0.1")&&c.snapshot().source.equals("builtin"));
+  check(c.snapshot().ruleVersion.equals("2.0.2")&&c.snapshot().source.equals("builtin"));
   check(!cache.toFile().isFile());
   /* A new check is a new flight and may install; that is the only way these rules can arrive. */
   check("updated".equals(awaitSettled(c)));
@@ -211,14 +211,14 @@ public final class QuirksUpdateControllerOfflineTest {
   for(String u:new String[]{"http://example.org/rules","https://u@example.org/rules","https://example.org:443/rules","https://example.org/rules?x=y","https://example.org/rules#x"}) {
    try{QuirksUpdateController.TrustConfig.fromApkAsset(json.replace("https://example.org/rules",u).getBytes(StandardCharsets.UTF_8));throw new AssertionError();}catch(IllegalArgumentException expected){}
   }
-  byte[] p=new String(base,StandardCharsets.UTF_8).replace("2.0.1","2.1.0").getBytes(StandardCharsets.UTF_8);byte[] envelope=SignedQuirksStoreOfflineTest.envelope(p,kp.getPrivate());
+  byte[] p=new String(base,StandardCharsets.UTF_8).replace("2.0.2","2.1.0").getBytes(StandardCharsets.UTF_8);byte[] envelope=SignedQuirksStoreOfflineTest.envelope(p,kp.getPrivate());
   Path dir=Files.createTempDirectory("q2-controller");
-  byte[] oldPayload=new String(base,StandardCharsets.UTF_8).replace("2.0.1","2.0.0").getBytes(StandardCharsets.UTF_8);
+  byte[] oldPayload=new String(base,StandardCharsets.UTF_8).replace("2.0.2","2.0.0").getBytes(StandardCharsets.UTF_8);
   byte[] oldEnvelope=SignedQuirksStoreOfflineTest.envelope(oldPayload,kp.getPrivate());
   Path oldCache=dir.resolve("old-cache");Files.write(oldCache,oldEnvelope);
   QuirksUpdateController upgrade=new QuirksUpdateController(cfg,oldCache.toFile(),base,26,(deadline,timeout)->transport(oldEnvelope,200,false),1000);
-  check(upgrade.status().result.equals("builtin_newer"));check(upgrade.snapshot().ruleVersion.equals("2.0.1"));check(upgrade.snapshot().source.equals("builtin"));
-  check(upgrade.check().result.equals("newer_local"));check(upgrade.snapshot().ruleVersion.equals("2.0.1"));check(java.util.Arrays.equals(oldEnvelope,Files.readAllBytes(oldCache)));
+  check(upgrade.status().result.equals("builtin_newer"));check(upgrade.snapshot().ruleVersion.equals("2.0.2"));check(upgrade.snapshot().source.equals("builtin"));
+  check(upgrade.check().result.equals("newer_local"));check(upgrade.snapshot().ruleVersion.equals("2.0.2"));check(java.util.Arrays.equals(oldEnvelope,Files.readAllBytes(oldCache)));
   byte[] badOld=oldEnvelope.clone();badOld[badOld.length-1]^=1;
   Path badOldCache=dir.resolve("bad-old-cache");Files.write(badOldCache,badOld);
   QuirksUpdateController badOldController=new QuirksUpdateController(cfg,badOldCache.toFile(),base,26,(deadline,timeout)->transport(badOld,200,false),1000);
@@ -232,7 +232,7 @@ public final class QuirksUpdateControllerOfflineTest {
   QuirksUpdateController collisionController=new QuirksUpdateController(cfg,collisionCache.toFile(),base,26,(deadline,timeout)->transport(collision,200,false),1000);
   check(collisionController.status().result.equals("cache_invalid"));check(collisionController.check().result.equals("failed"));
   QuirksUpdateController lateOld=new QuirksUpdateController(cfg,dir.resolve("late-old").toFile(),base,26,(deadline,timeout)->transport(oldEnvelope,200,true),100);
-  check(lateOld.check().result.equals("timeout"));Thread.sleep(700);check(lateOld.status().result.equals("timeout"));check(lateOld.snapshot().ruleVersion.equals("2.0.1"));
+  check(lateOld.check().result.equals("timeout"));Thread.sleep(700);check(lateOld.status().result.equals("timeout"));check(lateOld.snapshot().ruleVersion.equals("2.0.2"));
   AtomicInteger count=new AtomicInteger();CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
   QuirksUpdateController c=new QuirksUpdateController(cfg,dir.resolve("cache").toFile(),base,26,(deadline,timeout)->new QuirksUpdateController.Transport(){public byte[] fetch(NetworkPolicy.Snapshot policy,String url)throws IOException{count.incrementAndGet();check(url.equals("https://example.org/rules"));entered.countDown();try{release.await();return envelope;}catch(InterruptedException e){throw new IOException(e);}}public void close(){}},2000);
   ExecutorService ex=Executors.newFixedThreadPool(2,r->{Thread t=new Thread(r,"q2-test");t.setDaemon(true);return t;});Future<QuirksUpdateController.Status> a=ex.submit(c::check);entered.await();Future<QuirksUpdateController.Status> b=ex.submit(c::check);Thread.sleep(100);release.countDown();check(a.get().result.equals("updated"));check(b.get().result.equals("updated"));check(count.get()==1);check(c.snapshot().source.equals("verified-update"));
@@ -260,7 +260,7 @@ public final class QuirksUpdateControllerOfflineTest {
   Future<QuirksUpdateController.Status> timedOut=ex.submit(busy::check);
   check(busyEntered.await(2,TimeUnit.SECONDS));check(timedOut.get().result.equals("timeout"));check(busy.status().result.equals("timeout"));
   check(busy.check().result.equals("busy"));check(!dir.resolve("busy").toFile().isFile());
-  check(busy.status().result.equals("timeout"));check(busy.snapshot().ruleVersion.equals("2.0.1"));
+  check(busy.status().result.equals("timeout"));check(busy.snapshot().ruleVersion.equals("2.0.2"));
   busyHold.countDown();Thread.sleep(200);
   check(busy.snapshot().source.equals("builtin"));check(!dir.resolve("busy").toFile().isFile());
   /* ---- the same signed document twice is one install, and the second one says so ---- */

@@ -79,7 +79,7 @@ public final class AccountOpsGatewayOfflineTest {
         NanoHTTPD.Response response=call(s,"127.0.0.1","raccoon/balance","POST",body,null);
         String raw=ResponsesGatewayOfflineTest.read(response.getData()); JSONObject result=new JSONObject(raw);
         check(result.getInt("balance")==42 && !raw.contains("secret-test-token"),"balance and secrecy");
-        check(connections.size()==1 && connections.get(0).getURL().toString().equals("https://xiaohuanxiong.com/api/web/points/v1/balance"),"fixed origin");
+        check(connections.size()==1 && connections.get(0).getURL().toString().equals("https://www.xiaohuanxiong.com/api/web/points/v1/balance"),"fixed origin");
         check(!connections.get(0).getInstanceFollowRedirects() && connections.get(0).getRequestProperty("Authorization").equals("Bearer secret-test-token"),"safe transport");
         check(call(s,"127.0.0.1","raccoon/checkin","POST","{\"accountId\":\"missing\"}",null).getStatus().getRequestStatus()==404,"account required");
         loomy();
