@@ -24428,11 +24428,12 @@ public class GatewayServer extends NanoHTTPD {
             if(settlement!=null)req.onClose(settlement::close);
             int bestRejectedPriority=-1, bestRejectedStatus=0; String bestRejectedBody=null;
             boolean traeSignInRenewed=false;
+            boolean traeChatDevice=false;
             for(int i=0;i<functions.size();i++) {
                 String function=functions.get(i);
                 // A cancelled or expired request sends no further candidate.
                 if(i>0) req.check();
-                final JSONObject activeTraeAccount=account;
+                final JSONObject activeTraeAccount=traeChatDevice?TraeAuth.chatDevice(account):account;
                 if (i == 0) traeRateHistory(selectedAccount).asked(System.currentTimeMillis());
                 call=traeSend(target,payload,activeTraeAccount,meta,sid,levels,function,requested,req,out,
                         format==null?null:format.output(mask,middleware),settlement==null?null:
@@ -24457,6 +24458,11 @@ public class GatewayServer extends NanoHTTPD {
                                 continue;
                             }
                         } catch (Exception ignored) { }
+                    }
+                    // Trae CN 对旧 16/32 设备常回 4011；按官方插件做法，用 15/64 派生设备重试一次。
+                    if (!traeChatDevice && call.error!=null && "4011".equals(call.error.code)
+                            && TraeAuth.legacyDevice(activeTraeAccount) && req.mayContinueAfterRejection()) {
+                        traeChatDevice=true; traeRelease(call,req,true); call=null; i--; continue;
                     }
                     JSONObject rejection=new JSONObject().put("http_status",call.upstreamHttp);
                     // Catalog values come from upstream. Only the fixed function names are public diagnostics.

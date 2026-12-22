@@ -323,6 +323,19 @@ public final class TraeAuth {
         Response r=http(MODEL_HOST+path,"POST",body==null?new JSONObject():body,headers,network,ctx,deadline,batch?MAX_BATCH_CATALOG:MAX); if(r.status<200||r.status>=300)throw new Failure("http_"+r.status); if(r.json==null)throw new Failure("invalid_response"); return r.json;
     }
     static String ugDevice(JSONObject a) throws Exception { String id=a.optString("deviceId",""); if(id.matches("[0-9]{15}"))return id; String uid=a.optString("uid",""); if(id.isEmpty()&&uid.isEmpty())throw new Failure("invalid_device"); byte[] d=MessageDigest.getInstance("SHA-256").digest(("trae-cn-device\0"+id+"\0"+uid).getBytes(StandardCharsets.UTF_8)); byte[] first=Arrays.copyOf(d,15); return new BigInteger(1,first).mod(new BigInteger("900000000000000")).add(new BigInteger("100000000000000")).toString(); }
+    /** 旧版 16 位 id + 32 hex machine 的账号；TRAE CN 聊天常见 4011，需使用独立的 15/64 聊天设备。 */
+    static boolean legacyDevice(JSONObject a) {
+        return a!=null && a.optString("deviceId","").matches("[1-9][0-9]{15}")
+                && a.optString("machineId","").matches("[0-9a-fA-F]{32}");
+    }
+    static JSONObject chatDevice(JSONObject a) throws Exception {
+        if(!legacyDevice(a))return a;
+        JSONObject out=copy(a);
+        out.put("deviceId",ugDevice(a));
+        byte[] d=MessageDigest.getInstance("SHA-256").digest(("trae-cn-machine\0"+a.optString("machineId","")+"\0"+a.optString("uid","")).getBytes(StandardCharsets.UTF_8));
+        out.put("machineId",TraeDevice.hex(d));
+        return out;
+    }
     private static Map<String,String> ugHeaders(JSONObject a) throws Exception {
         Map<String,String> h=new LinkedHashMap<>();
         h.put("Content-Type","application/json");
