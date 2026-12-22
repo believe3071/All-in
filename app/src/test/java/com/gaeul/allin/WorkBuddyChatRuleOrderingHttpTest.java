@@ -389,8 +389,8 @@ public final class WorkBuddyChatRuleOrderingHttpTest {
                 check(header(sent.headers,"X-Request-ID")!=null,site.provider+": request id is still written");
                 check("application/json".equals(header(sent.headers,"Content-Type")),
                         site.provider+": content type stays the transport's: "+header(sent.headers,"Content-Type"));
-                check(!sent.headers.containsKey("Content-Encoding"),
-                        site.provider+": official client sends plain JSON body: "
+                check("gzip".equals(header(sent.headers,"Content-Encoding")),
+                        site.provider+": official client gzips chat body: "
                         +header(sent.headers,"Content-Encoding"));
                 check("identity".equals(header(sent.headers,"Accept-Encoding")),
                         site.provider+": accept-encoding stays the policy's: "

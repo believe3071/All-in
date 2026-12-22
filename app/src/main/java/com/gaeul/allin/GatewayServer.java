@@ -21194,6 +21194,11 @@ public class GatewayServer extends NanoHTTPD {
             }
             WorkBuddyGrowth.apply(target.providerId,payload,workbuddyHeaders.get("X-Conversation-ID"),null);
             byte[] requestBytes = payload.toString().getBytes("UTF-8");
+            if(isWorkBuddy) {
+                ByteArrayOutputStream compressed=new ByteArrayOutputStream();
+                try(java.util.zip.GZIPOutputStream gzip=new java.util.zip.GZIPOutputStream(compressed)){gzip.write(requestBytes);}
+                requestBytes=compressed.toByteArray();conn.setRequestProperty("Content-Encoding","gzip");
+            }
             conn.setFixedLengthStreamingMode(requestBytes.length);
             if(target.commercialCandidates!=null || "raccoon".equals(target.providerId) || !workbuddyHeaders.isEmpty() || "zcode".equals(target.providerId)) {
                 workBuddyPhase = Phase.OUTBOUND_ADMISSION;

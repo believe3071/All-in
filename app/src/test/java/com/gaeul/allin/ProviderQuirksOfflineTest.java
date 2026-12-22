@@ -52,14 +52,14 @@ public class ProviderQuirksOfflineTest {
         String url=WB_CHAT;
         Map<String,String> h=q.headers("workbuddy","openai",url); check(h.size()==7 && h.get("X-Product").equals("SaaS"));
         check(!h.containsKey("X-Conversation-ID"));
-        check("WorkBuddy/5.13.2 CLI/2.185.0".equals(h.get("User-Agent")));
-        check("WorkBuddy/5.12.4 workbuddy-ai/5.12.4 CLI/2.181.0".equals(q.headers("workbuddy-ai","openai","https://www.workbuddy.ai/v2/chat/completions").get("User-Agent")));
+        check("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0".equals(h.get("User-Agent")));
+        check("WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0".equals(q.headers("workbuddy-ai","openai","https://www.workbuddy.ai/v2/chat/completions").get("User-Agent")));
         String legacy=s.replace("1.0.2","1.0.1").replace("\"X-Agent-Type\": \"main\"", "\"X-Conversation-ID\": \"00000000-0000-0000-0000-000000000000\", \"X-Agent-Type\": \"main\"");
         check(ProviderQuirks.parse(legacy.getBytes(StandardCharsets.UTF_8)).headers("workbuddy","openai",url).containsKey("X-Conversation-ID"));
         reject(s.replace("\"X-Product\": \"SaaS\",", ""));
         reject(s.replace("\"X-Product\": \"SaaS\"", "\"X-Product\": \"SaaS\", \"Accept\": \"application/json\""));
         try{h.put("X-Product","bad");throw new AssertionError();}catch(UnsupportedOperationException expected){}
-        ProviderQuirks.Snapshot changed=ProviderQuirks.parse(s.replace("WorkBuddy/5.13.2 CLI/2.185.0","CLI/test-static").getBytes(StandardCharsets.UTF_8));
+        ProviderQuirks.Snapshot changed=ProviderQuirks.parse(s.replace("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0","CLI/test-static").getBytes(StandardCharsets.UTF_8));
         check("CLI/test-static".equals(changed.headers("workbuddy","openai",url).get("User-Agent")));
         reject(s.replace("1.0.2","made-up"));
         check(q.headers("workbuddy-ai","openai","https://www.workbuddy.ai/v2/chat/completions").size()==7);
