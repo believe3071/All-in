@@ -411,10 +411,21 @@ public final class TraeV5 {
                 Object prev = dst.opt(k);
                 if (prev instanceof String && v instanceof String) dst.put(k, (String) prev + (String) v);
                 else if (prev instanceof JSONObject && v instanceof JSONObject) mergeArgs((JSONObject) prev, (JSONObject) v);
-                else if (prev instanceof JSONArray && v instanceof JSONArray) {
-                    JSONArray a = (JSONArray) prev;
-                    for (int i = 0; i < ((JSONArray) v).length(); i++) a.put(((JSONArray) v).opt(i));
-                } else dst.put(k, v);
+                else if (prev instanceof JSONArray && v instanceof JSONArray) mergeArray((JSONArray) prev, (JSONArray) v);
+                else dst.put(k, v);
+            }
+        }
+
+        /** v5 streams arrays element-wise: each delta's index i is the next text of the same item. */
+        private static void mergeArray(JSONArray a, JSONArray b) {
+            for (int i = 0; i < b.length(); i++) {
+                Object bv = b.opt(i);
+                if (i >= a.length()) { a.put(bv); continue; }
+                Object av = a.opt(i);
+                if (av instanceof String && bv instanceof String) a.put(i, (String) av + (String) bv);
+                else if (av instanceof JSONObject && bv instanceof JSONObject) mergeArgs((JSONObject) av, (JSONObject) bv);
+                else if (av instanceof JSONArray && bv instanceof JSONArray) mergeArray((JSONArray) av, (JSONArray) bv);
+                else a.put(i, bv);
             }
         }
 

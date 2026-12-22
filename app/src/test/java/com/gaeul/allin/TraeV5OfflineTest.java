@@ -102,6 +102,11 @@ public class TraeV5OfflineTest {
         ok("bj".equals(na.getString("city")) && na.getInt("days") == 3);
         ok("{\"a\":1}".equals(TraeV5.EventStream.normalizeToolArgs("{\"a\":1}")));
         ok("{}".equals(TraeV5.EventStream.normalizeToolArgs("  ")));
+        // arrays merge index-wise (string pieces of the same item), not by appending
+        JSONObject nq = new JSONObject(TraeV5.EventStream.normalizeToolArgs(
+                "{\"queries\":[\"2026\\u5e745\\u67082\"]}{\"queries\":[\"1\\u65e5 \\u4eca\\u65e5\\u70ed\\u70b9\\u65b0\\u95fb\",\"\\u4eca\\u65e5\\u70ed\\u70b9\"]}"));
+        JSONArray qs = nq.getJSONArray("queries");
+        ok(qs.length()==2 && "2026年5月21日 今日热点新闻".equals(qs.getString(0)) && "今日热点".equals(qs.getString(1)));
 
         // an internal-only tool (ExperienceRecall) is auto-answered on the same context and continued
         String exp1 = "event:context_config\ndata:{\"context_id\":\"ctx_9\"}\n\n"
