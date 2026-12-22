@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "minimumEngineVersion": 1,
-  "ruleVersion": "1.0.2",
+  "ruleVersion": "2.0.1",
   "rules": [
     {
       "id": "workbuddy-headers",
