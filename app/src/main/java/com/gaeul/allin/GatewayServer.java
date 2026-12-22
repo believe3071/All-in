@@ -24210,7 +24210,7 @@ public class GatewayServer extends NanoHTTPD {
 
         synchronized int refused(long now) {
             if (firstRefusal < 0) firstRefusal = afterIdle ? now - LONG_LIMIT : now;
-            return now - firstRefusal >= LONG_LIMIT ? 1800 : 60;
+            return now - firstRefusal >= LONG_LIMIT ? 1800 : 120;
         }
 
         synchronized void answered() {
@@ -24399,6 +24399,7 @@ public class GatewayServer extends NanoHTTPD {
             int bestRejectedPriority=-1, bestRejectedStatus=0; String bestRejectedBody=null;
             boolean traeSignInRenewed=false;
             boolean traeChatDevice=false;
+            int traeSoftRetries=0;
             for(int i=0;i<functions.size();i++) {
                 String function=functions.get(i);
                 // A cancelled or expired request sends no further candidate.
@@ -24433,6 +24434,15 @@ public class GatewayServer extends NanoHTTPD {
                     if (!traeChatDevice && call.error!=null && "4011".equals(call.error.code)
                             && TraeAuth.legacyDevice(activeTraeAccount) && req.mayContinueAfterRejection()) {
                         traeChatDevice=true; traeRelease(call,req,true); call=null; i--; continue;
+                    }
+                    // 社区实测 4011 常是短抖动（4–8 秒自愈）：同账号同 function 先退避重试 2 次
+                    // （1.5s / 3s）；成功后 traeRateHistory.answered()，不进冷却、不换号。
+                    if ("4011".equals(code) && traeSoftRetries < 2 && traeMayTryNext(req)) {
+                        traeSoftRetries++;
+                        traeRelease(call, req, true); call = null;
+                        if (req != null) req.awaitMillis(traeSoftRetries == 1 ? 1500L : 3000L);
+                        i--;
+                        continue;
                     }
                     JSONObject rejection=new JSONObject().put("http_status",call.upstreamHttp);
                     // Catalog values come from upstream. Only the fixed function names are public diagnostics.

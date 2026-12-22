@@ -350,8 +350,8 @@ public final class TraeGatewayHttpTest {
     static void failures(Gateway g,Upstream u,Upstream backup) throws Exception {
         for(String mode:new String[]{"401","400","json","truncated","error"}) {u.mode=mode;int before=u.count.get(),fallback=backup.count.get();Result r=post(g,"/v1/chat/completions",chat("group/fixture",false));check(r.status>=400,"failure status "+mode+" "+r.status);check(u.count.get()==before+1&&backup.count.get()==fallback,"no replay or fallback "+mode);}
         u.mode="ok";check(post(g,"/v1/chat/completions",chat("trae-cn/fixture",false)).status==200,"admission released after failures");
-        u.mode="rate";int before=u.count.get();Result rate=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));check(rate.status==429 && rate.body.contains("4011"),"SSE first error mapped before HTTP success");check(u.count.get()==before+1,"single rate request");
-        rate=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));check(rate.status==429 && u.count.get()==before+1,"account rate cooldown no network");
+        u.mode="rate";int before=u.count.get();Result rate=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));check(rate.status==429 && rate.body.contains("4011"),"SSE first error mapped before HTTP success");check(u.count.get()==before+3,"two same-account retries then 429");
+        rate=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));check(rate.status==429 && u.count.get()==before+3,"account rate cooldown no network");
     }
     static void api(Gateway g,Upstream u,JSONObject config) throws Exception {
         check(RoutingSetupOfflineTest.status(g.inner,"192.168.1.2","/api/auth/trae-cn/init","GET","",null)==401,"init remote auth");Result r=http(g,"/api/auth/trae-cn/init","GET",null,true);check(r.status==200&&new JSONObject(r.body).getString("url").startsWith("https://"),"init URL");
@@ -652,14 +652,14 @@ public final class TraeGatewayHttpTest {
     public static void main(String[] args) throws Exception {
         GatewayServer.TraeRateHistory history = new GatewayServer.TraeRateHistory();
         history.asked(0);
-        check(history.refused(0) == 60, "first 4011 is short");
+        check(history.refused(0) == 120, "first 4011 is short");
         history.asked(1_799_999);
-        check(history.refused(1_799_999) == 60, "4011 below threshold");
+        check(history.refused(1_799_999) == 120, "4011 below threshold");
         history.asked(1_800_000);
         check(history.refused(1_800_000) == 1800, "persistent 4011");
         history.answered();
         history.asked(1_810_000);
-        check(history.refused(1_810_000) == 60, "successful reply resets 4011 history");
+        check(history.refused(1_810_000) == 120, "successful reply resets 4011 history");
         history.answered();
         history.asked(3_610_000);
         check(history.refused(3_610_000) == 1800, "4011 after long idle");
