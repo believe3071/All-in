@@ -64,8 +64,9 @@ public class TraeV5OfflineTest {
         JSONArray rules = rc.getJSONObject("base_render_context").getJSONArray("raw_rules");
         ok(rules.length()==1 && "SYS".equals(rules.getJSONObject(0).getString("content")));
         JSONObject caps = rc.getJSONObject("capabilities");
-        ok(caps.getJSONArray("available_tool_list").length()==2);
+        ok(caps.getJSONArray("available_tool_list").length()==3);
         ok("mcp_codex_get_weather".equals(caps.getJSONArray("available_tool_list").getString(0)));
+        ok("DeferExecuteTool".equals(caps.getJSONArray("available_tool_list").getString(2)));
         ok("get_weather".equals(p2.toolMap.fullToOrig.get("mcp_codex_get_weather")));
         String ut = p2.body.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content");
         ok(ut.contains("Conversation Transcript") && ut.contains("之前的问题") && ut.contains("之前的回答") && ut.contains("新的问题"));
@@ -125,6 +126,23 @@ public class TraeV5OfflineTest {
         JSONObject tr0 = sent[0].getJSONObject("input").getJSONObject("tool_results").getJSONArray("results").getJSONObject(0);
         ok("call_x".equals(tr0.getString("tool_call_id")) && "ExperienceRecall".equals(tr0.getString("tool_name")));
         ok("s1".equals(sent[0].getJSONObject("turn").getString("session_id")));
+
+        // ToolSearch -> tool_search_output -> DeferExecuteTool -> client's own tool call
+        String ts1 = "event:context_config\ndata:{\"context_id\":\"ctx_t\"}\n\n"
+                + "event:history\ndata:{\"history\":{\"history_id\":\"ht_1\"}}\n\n"
+                + "event:tool_call_delta\ndata:{\"index\":0,\"tool_call_id\":\"call_ts\",\"tool_name\":\"ToolSearch\",\"arguments_delta\":\"{\\\"tool_names\\\":[\\\"mcp_codex_get_weather\\\"]}\"}\n\n"
+                + "event:request_completion\ndata:{\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n";
+        String ts2 = "event:tool_call_delta\ndata:{\"index\":0,\"tool_call_id\":\"call_df\",\"tool_name\":\"DeferExecuteTool\",\"arguments_delta\":\"{\\\"toolName\\\":\\\"mcp_codex_get_weather\\\",\\\"params\\\":{\\\"city\\\":\\\"北京\\\"}}\"}\n\n"
+                + "event:request_completion\ndata:{\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n";
+        final JSONObject[] sent2 = {null};
+        TraeV5.Continuation cont2 = body -> { sent2[0] = body; return input(ts2); };
+        JSONObject rt2 = TraeStream.aggregate(new TraeV5.EventStream(input(ts1), p2.toolMap.fullToOrig, cont2, turn, p2.toolMap.searchTools),
+                new JSONArray().put(tool("get_weather")).put(tool("get_time")), "m", null, null);
+        JSONObject rs = sent2[0].getJSONObject("input").getJSONObject("tool_results").getJSONArray("results").getJSONObject(0);
+        ok(rs.getString("content").contains("tool_search_output") && rs.getString("content").contains("mcp_codex_get_weather"));
+        JSONArray tc2 = rt2.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getJSONArray("tool_calls");
+        ok(tc2.length()==1 && "get_weather".equals(tc2.getJSONObject(0).getJSONObject("function").getString("name")));
+        ok("{\"city\":\"北京\"}".equals(tc2.getJSONObject(0).getJSONObject("function").getString("arguments")));
 
         System.out.println("TraeV5OfflineTest OK");
     }

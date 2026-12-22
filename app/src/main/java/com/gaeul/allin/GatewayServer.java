@@ -24439,7 +24439,7 @@ public class GatewayServer extends NanoHTTPD {
                 catch(Exception e){ throw new IOException(e); }
             };
             TraeUsage usage=new TraeUsage(U_ROW.get());
-            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn),payload.optJSONArray("tools"),requested,req,usage,0,null);
+            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools),payload.optJSONArray("tools"),requested,req,usage,0,null);
             try { ts.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { return null; }
             usage.serve();

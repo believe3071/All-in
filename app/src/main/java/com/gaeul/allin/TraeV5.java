@@ -113,6 +113,7 @@ public final class TraeV5 {
     static final class ToolMap {
         JSONObject caps;
         final Map<String, String> fullToOrig = new HashMap<>();
+        final JSONArray searchTools = new JSONArray();
     }
 
     static ToolMap buildCapabilities(JSONArray tools) {
@@ -147,8 +148,17 @@ public final class TraeV5 {
                     .put("description", fn.optString("description", "")).put("input_schema", schema));
             names.put(cand);
             avail.put(full);
+            JSONObject po;
+            try { po = params instanceof JSONObject ? (JSONObject) params : new JSONObject(schema); } catch (Exception e) { po = new JSONObject(); }
+            tm.searchTools.put(new JSONObject().put("name", full).put("description", fn.optString("description", "")).put("parameters", po));
         }
         if (defs.length() == 0) return tm;
+        // Declaring this makes v5 put the real MCP tools in allowed_deferred_tool_names and let the
+        // model call them back as "DeferExecuteTool" (which we translate into the client's tool call).
+        defs.put(new JSONObject().put("name", "DeferExecuteTool").put("label", "DeferExecuteTool")
+                .put("full_label", "DeferExecuteTool").put("description", "Execute a tool discovered by ToolSearch.")
+                .put("input_schema", "{\"type\":\"object\",\"properties\":{\"toolName\":{\"type\":\"string\"},\"params\":{\"type\":\"object\"}}}"));
+        names.put("DeferExecuteTool"); avail.put("DeferExecuteTool");
         tm.caps = new JSONObject()
                 .put("available_tool_list", avail)
                 .put("mcp_tool_names", new JSONObject().put(MCP_SERVER, names))
@@ -297,6 +307,7 @@ public final class TraeV5 {
         private final Set<String> declaredNames;
         private final Continuation continuation;
         private final JSONObject turn;
+        private final JSONArray searchTools;
         private String contextId = "";
         private final JSONArray historyIds = new JSONArray();
         private int hops;
@@ -309,15 +320,20 @@ public final class TraeV5 {
         static final class Slot { String id = "", name = "", args = ""; }
 
         EventStream(InputStream in, Map<String, String> fullToOrig) {
-            this(in, fullToOrig, null, null);
+            this(in, fullToOrig, null, null, null);
         }
 
         EventStream(InputStream in, Map<String, String> fullToOrig, Continuation continuation, JSONObject turn) {
+            this(in, fullToOrig, continuation, turn, null);
+        }
+
+        EventStream(InputStream in, Map<String, String> fullToOrig, Continuation continuation, JSONObject turn, JSONArray searchTools) {
             this.reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
             this.fullToOrig = fullToOrig == null ? Collections.<String, String>emptyMap() : fullToOrig;
             this.declaredNames = new HashSet<>(this.fullToOrig.values());
             this.continuation = continuation;
             this.turn = turn;
+            this.searchTools = searchTools == null ? new JSONArray() : searchTools;
         }
 
         private void append(byte[] add) {
@@ -363,12 +379,31 @@ public final class TraeV5 {
             if (slots.isEmpty()) return;
             JSONArray arr = new JSONArray(); int idx = 0;
             for (Slot s : slots.values()) {
+                if ("DeferExecuteTool".equals(s.name)) {
+                    JSONObject dc = deferredCall(s);
+                    if (dc != null) { dc.put("index", idx++); arr.put(dc); }
+                    continue;
+                }
                 String args = normalizeToolArgs(s.args);
                 String id = s.id.isEmpty() ? ("call_" + UUID.randomUUID().toString().replace("-", "")) : s.id;
                 arr.put(new JSONObject().put("index", idx++).put("id", id).put("type", "function")
                         .put("function", new JSONObject().put("name", restore(s.name)).put("arguments", args)));
             }
-            emitEvent("output", new JSONObject().put("tool_calls", arr));
+            if (arr.length() > 0) emitEvent("output", new JSONObject().put("tool_calls", arr));
+        }
+
+        /** DeferExecuteTool{toolName, params} -> the client's own tool call name + arguments. */
+        private JSONObject deferredCall(Slot s) {
+            try {
+                JSONObject a = new JSONObject(normalizeToolArgs(s.args));
+                String tn = a.optString("toolName", "");
+                if (tn.isEmpty()) return null;
+                Object p = a.opt("params");
+                String args = p == null || p == JSONObject.NULL ? "{}" : (p instanceof String ? (String) p : p.toString());
+                String id = s.id.isEmpty() ? ("call_" + UUID.randomUUID().toString().replace("-", "")) : s.id;
+                return new JSONObject().put("id", id).put("type", "function")
+                        .put("function", new JSONObject().put("name", restore(tn)).put("arguments", args));
+            } catch (Exception e) { return null; }
         }
 
         /**
@@ -456,7 +491,14 @@ public final class TraeV5 {
             if (continuation == null || contextId.isEmpty() || historyIds.length() == 0 || hops >= 2) return false;
             JSONArray results = new JSONArray();
             for (Slot s : slots.values()) {
-                String text = internalResultText(s.name.isEmpty() ? "ToolSearch" : s.name);
+                String text;
+                if ("ToolSearch".equals(s.name)) {
+                    JSONObject arg;
+                    try { arg = new JSONObject(normalizeToolArgs(s.args)); } catch (Exception e) { arg = new JSONObject(); }
+                    text = toolSearchOutput(arg, s.id);
+                } else {
+                    text = internalResultText(s.name.isEmpty() ? "ToolSearch" : s.name);
+                }
                 results.put(new JSONObject().put("tool_call_id", s.id).put("tool_name", s.name)
                         .put("status", "success").put("content", text).put("output", text));
             }
@@ -471,6 +513,38 @@ public final class TraeV5 {
             slots.clear();
             hops++;
             return true;
+        }
+
+        /**
+         * The OpenAI-Responses-shaped tool_search_output that makes a deferred-tool model accept
+         * a ToolSearch result and move on to DeferExecuteTool.
+         */
+        private String toolSearchOutput(JSONObject args, String callId) {
+            JSONArray names = args.optJSONArray("tool_names");
+            JSONArray queries = args.optJSONArray("queries");
+            JSONArray out = new JSONArray();
+            for (int i = 0; i < searchTools.length(); i++) {
+                JSONObject t = searchTools.optJSONObject(i);
+                if (t == null) continue;
+                String name = t.optString("name", "");
+                boolean match = false;
+                if (names != null && names.length() > 0) {
+                    for (int k = 0; k < names.length(); k++) {
+                        String want = names.optString(k, "");
+                        if (!want.isEmpty() && (name.equals(want) || name.endsWith(want) || want.endsWith(name) || name.contains(want))) { match = true; break; }
+                    }
+                } else if (queries != null && queries.length() > 0) {
+                    String hay = (name + " " + t.optString("description", "")).toLowerCase(Locale.ROOT);
+                    for (int k = 0; k < queries.length(); k++) {
+                        String want = queries.optString(k, "").trim().toLowerCase(Locale.ROOT);
+                        if (!want.isEmpty() && hay.contains(want)) { match = true; break; }
+                    }
+                } else match = searchTools.length() <= 30;
+                if (match) out.put(new JSONObject().put("type", "function").put("function",
+                        new JSONObject().put("name", name).put("description", t.optString("description", "")).put("parameters", t.opt("parameters"))));
+            }
+            return new JSONObject().put("type", "tool_search_output").put("call_id", callId)
+                    .put("status", "completed").put("execution", "client").put("tools", out).toString();
         }
 
         private void emitDone() {
@@ -545,6 +619,15 @@ public final class TraeV5 {
                 }
                 if ("error".equals(ev)) { emitEvent("error", d); ended = true; continue; }
                 if ("request_completion".equals(ev)) {
+                    boolean hasDefer = false;
+                    for (Slot s : slots.values()) if ("DeferExecuteTool".equals(s.name)) { hasDefer = true; break; }
+                    if (hasDefer) {
+                        emitToolCalls();
+                        String f0 = d.optString("finish_reason", "");
+                        emitEvent("done", new JSONObject().put("finish_reason", f0.isEmpty() ? "tool_calls" : f0));
+                        append("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+                        sawDone = true; ended = true; continue;
+                    }
                     if (internalOnly() && hops < 2) {
                         try { if (continueInternal()) continue; }
                         catch (Exception cont) {
