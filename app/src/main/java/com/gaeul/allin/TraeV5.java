@@ -185,10 +185,12 @@ public final class TraeV5 {
                 if (!txt.isEmpty()) block = "User: " + txt;
             }
             if (block.isEmpty()) continue;
+            if (block.length() > 8000) block = block.substring(0, 8000) + "\n...(truncated)...";
             if (sb.length() > 0) sb.append("\n\n");
             sb.append(block);
         }
-        return sb.toString();
+        String out = sb.toString();
+        return out.length() > 120000 ? out.substring(out.length() - 120000) : out;
     }
 
     static final class Prepared {
