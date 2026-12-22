@@ -21137,6 +21137,9 @@ public class GatewayServer extends NanoHTTPD {
                 for (java.util.Map.Entry<String, String> h : LoomyAuth.clientHeaders(target.account, false).entrySet()) {
                     conn.setRequestProperty(h.getKey(), h.getValue());
                 }
+                for (java.util.Map.Entry<String, String> h : LoomyAuth.chatHeaders(target.account, U_SESSION.get()).entrySet()) {
+                    conn.setRequestProperty(h.getKey(), h.getValue());
+                }
             }
 
             // Only matched immutable built-in rules restyle the legacy static headers. A document

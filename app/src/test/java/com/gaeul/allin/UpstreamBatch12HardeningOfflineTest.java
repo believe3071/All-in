@@ -94,6 +94,18 @@ public final class UpstreamBatch12HardeningOfflineTest {
         check("loomy-desktop/2.0.0".equals(drawH.get("X-Loomy-Client")), "draw client header");
         check(!drawH.containsKey("X-Loomy-Kernel"), "draw omits kernel header");
         check("image_generate".equals(drawH.get("X-Loomy-Request-Purpose")), "draw sets image_generate purpose");
+
+        Map<String, String> chat1 = LoomyAuth.chatHeaders(accWithUid, "sess-A");
+        Map<String, String> chat2 = LoomyAuth.chatHeaders(accWithUid, "sess-A");
+        Map<String, String> chat3 = LoomyAuth.chatHeaders(accWithUid, "sess-B");
+        check(chat1.get("chatid").matches("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"), "chatid uuid v4 shape");
+        check(chat1.get("chatid").equals(chat2.get("chatid")), "same session keeps chatid");
+        check(!chat1.get("chatid").equals(chat3.get("chatid")), "different session changes chatid");
+        check(!chat1.get("msgid").equals(chat2.get("msgid")), "msgid fresh per reply");
+        check(!chat1.get("chatid").contains("sess-A"), "chatid does not echo the session name");
+        Map<String, String> lone1 = LoomyAuth.chatHeaders(accWithUid, "");
+        Map<String, String> lone2 = LoomyAuth.chatHeaders(accWithUid, null);
+        check(lone1.get("chatid").equals(lone2.get("chatid")), "unnamed conversation shares one chatid per account");
     }
 
     private static void testAntigravityCloakAndReword() {
