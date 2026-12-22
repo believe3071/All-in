@@ -20035,33 +20035,24 @@ public class GatewayServer extends NanoHTTPD {
                 }
                 Map<String,String> errHeaders=transportResponse.headers();
                 String error=transportResponse.readErrorBody();
-                // Explicit 401 invalid_token recovery (at most once; bare 401 never triggers refresh).
+                // Official client / upstream gateway semantics: any 401 refreshes once, then retries.
                 if (out.status == 401 && !nativeSignInRenewed
                         && target.account != null && "oauth".equals(target.account.optString("type"))
                         && !target.account.optString("refresh", "").isEmpty()
                         && (request == null || request.mayContinueAfterRejection())) {
-                    String wbChallenge = null;
-                    if (errHeaders != null) {
-                        for (Map.Entry<String, String> h : errHeaders.entrySet()) {
-                            if ("WWW-Authenticate".equalsIgnoreCase(h.getKey())) { wbChallenge = h.getValue(); break; }
+                    try {
+                        JSONObject refreshed = ensureStoredToken(target.providerId, target.account, target.apiKey);
+                        String next = storedAccess(refreshed);
+                        if (refreshed != null && !next.isEmpty() && !next.equals(target.apiKey)) {
+                            nativeSignInRenewed = true;
+                            target.account = refreshed;
+                            target.apiKey = next;
+                            attachRowSecrets(U_ROW.get(), target, null);
+                            transportResponse = null;
+                            releaseNativeSend(result, request);
+                            continue;
                         }
-                    }
-                    boolean wbInvalidToken = WorkBuddyAuth.isExplicitInvalidToken(wbChallenge, error);
-                    if (wbInvalidToken) {
-                        try {
-                            JSONObject refreshed = ensureStoredToken(target.providerId, target.account, target.apiKey);
-                            String next = storedAccess(refreshed);
-                            if (refreshed != null && !next.isEmpty() && !next.equals(target.apiKey)) {
-                                nativeSignInRenewed = true;
-                                target.account = refreshed;
-                                target.apiKey = next;
-                                attachRowSecrets(U_ROW.get(), target, null);
-                                transportResponse = null;
-                                releaseNativeSend(result, request);
-                                continue;
-                            }
-                        } catch (Exception ignored) { }
-                    }
+                    } catch (Exception ignored) { }
                 }
                 JSONObject reduced=!signatureRetried && WorkBuddyNativeSignatureRecovery.isSignatureRefusal(out.status,error)
                         ? WorkBuddyNativeSignatureRecovery.withoutThinkingBlocks(bodyForSend) : null;
@@ -21366,28 +21357,24 @@ public class GatewayServer extends NanoHTTPD {
                     && target.account != null && "oauth".equals(target.account.optString("type"))
                     && !target.account.optString("refresh", "").isEmpty()
                     && (request == null || request.mayContinueAfterRejection())) {
-                String wbChallenge = conn.getHeaderField("WWW-Authenticate");
-                String wbErrText = (error.body != null && !error.body.isEmpty()) ? error.body : error.raw;
-                if (WorkBuddyAuth.isExplicitInvalidToken(wbChallenge, wbErrText)) {
-                    try {
-                        // Reuses already-updated stored access first via AccountTokenCoordinator;
-                        // only consumes refresh if stored access still matches the rejected token.
-                        JSONObject refreshed = ensureStoredToken(target.providerId, target.account, target.apiKey);
-                        String next = storedAccess(refreshed);
-                        if (refreshed != null && !next.isEmpty() && !next.equals(target.apiKey)) {
-                            workBuddySignInRenewed = true;
-                            target.account = refreshed;
-                            target.apiKey = next;
-                            attachRowSecrets(U_ROW.get(), target, null);
-                            if (request != null) { request.check(); request.detach(conn); }
-                            conn.disconnect(); conn = null;
-                            if (outboundTicket != null) { outboundTicket.close(); outboundTicket = null; }
-                            preReadError = null;
-                            out.retryAfter = null;
-                            continue;
-                        }
-                    } catch (Exception ignored) { }
-                }
+                try {
+                    // Reuses already-updated stored access first via AccountTokenCoordinator;
+                    // only consumes refresh if stored access still matches the rejected token.
+                    JSONObject refreshed = ensureStoredToken(target.providerId, target.account, target.apiKey);
+                    String next = storedAccess(refreshed);
+                    if (refreshed != null && !next.isEmpty() && !next.equals(target.apiKey)) {
+                        workBuddySignInRenewed = true;
+                        target.account = refreshed;
+                        target.apiKey = next;
+                        attachRowSecrets(U_ROW.get(), target, null);
+                        if (request != null) { request.check(); request.detach(conn); }
+                        conn.disconnect(); conn = null;
+                        if (outboundTicket != null) { outboundTicket.close(); outboundTicket = null; }
+                        preReadError = null;
+                        out.retryAfter = null;
+                        continue;
+                    }
+                } catch (Exception ignored) { }
             }
             preReadError = error.safe;
             completeWorkBuddyRejection = error.complete;
