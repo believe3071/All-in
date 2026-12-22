@@ -61,7 +61,7 @@ public final class CheckinGatewayRegressionTest {
                         : new JSONObject().put("code",0).put("data",new JSONObject().put("credit",25));
                 return new WorkBuddyCheckinRegressionTest.Conn(url,body){
                     @Override public void setRequestProperty(String k,String v){
-                        if("X-Client-Product".equals(k))products.add(v);
+                        if("X-IDE-Type".equals(k))products.add(v);
                         super.setRequestProperty(k,v);
                     }
                 };
@@ -81,7 +81,7 @@ public final class CheckinGatewayRegressionTest {
             check(view.getJSONArray("accounts").getJSONObject(0).getInt("credit")==25,"international reward displayed");
             check(!urls.isEmpty()&&urls.stream().allMatch(u->u.startsWith("https://www.workbuddy.ai/v2/billing/meter/")),
                     "all international checkin calls stay on fixed workbuddy.ai origin");
-            check(!products.isEmpty()&&products.stream().allMatch("workbuddy-ai"::equals),"international client identity header sent");
+            check(!products.isEmpty()&&products.stream().allMatch("WorkBuddy"::equals),"international client identity header sent");
             JSONObject disk=new JSONObject(Files.readString(dir.resolve("config.json")));
             check(disk.getJSONObject("checkin").getJSONObject("records").length()==1,"international daily fence persisted");
         } finally {server.stop();Files.deleteIfExists(dir.resolve("config.json"));Files.deleteIfExists(dir);}

@@ -209,8 +209,8 @@ public final class WorkBuddyPolicy {
             h.put("X-Domain", expectedHost);
         }
         if (!uid.isEmpty()) h.put("X-User-Id", uid);
-        h.put("User-Agent", agent(ai));
-        if(ai)h.put("Accept-Language","en");
+        h.put("User-Agent", imageRoute && ai ? AI_ELECTRON_UA : agent(ai));
+        if(ai){h.put("Accept-Language","en");h.put("X-Client-Commit",AI_BUILD_COMMIT);h.put("X-Client-Release-Date",AI_BUILD_DATE);}
         h.put("X-Client-Version", app(ai));
         h.put("X-Client-Platform", CLIENT_PLATFORM);
         h.put("X-Client-Product", ai?"workbuddy-ai":"WorkBuddy");
@@ -219,21 +219,22 @@ public final class WorkBuddyPolicy {
         h.put("X-IDE-Type", "WorkBuddy");
         h.put("X-IDE-Name", "WorkBuddy");
         h.put("X-IDE-Version", app(ai));
-        h.put("X-Agent-Intent", "craft");
+        String model = outboundPayload == null ? "" : outboundPayload.optString("model","");
+        boolean custom = model.startsWith("custom:") || model.startsWith("custom-local:");
+        if (imageRoute || !custom) h.put("X-Agent-Intent", "craft");
+        if (!imageRoute && !custom) h.put("X-Private-Data", "true");
         h.put("X-Agent-Purpose", "conversation");
         h.put("X-Agent-Type", "main");
         h.put("X-Agent-Runtime", "local-agent");
-        if(!ai)h.put("X-Agent-Core","agent-cli");
-        h.put("X-Private-Data","true");
         h.put("Accept", nativeMessages ? "text/event-stream" : "application/json");
         if (nativeMessages) h.put("anthropic-version", "2023-06-01");
         h.put("Accept-Encoding", "identity");
         h.put("X-Stainless-Retry-Count", "0");
         h.put("X-Stainless-Timeout", "1200");
         h.put("X-Stainless-Lang", "js");
-        h.put("X-Stainless-Package-Version", STAINLESS_PACKAGE_VERSION);
-        h.put("X-Stainless-OS", STAINLESS_OS);
-        h.put("X-Stainless-Arch", STAINLESS_ARCH);
+        h.put("X-Stainless-Package-Version", imageRoute ? "6.25.0" : "7.39.0");
+        h.put("X-Stainless-OS", "Linux");
+        h.put("X-Stainless-Arch", "arm64");
         h.put("X-Stainless-Runtime", "node");
         h.put("X-Stainless-Runtime-Version", STAINLESS_RUNTIME_VERSION);
         String session = explicitSession == null ? "" : explicitSession.trim();

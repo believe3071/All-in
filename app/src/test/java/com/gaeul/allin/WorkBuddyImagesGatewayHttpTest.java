@@ -177,7 +177,7 @@ public final class WorkBuddyImagesGatewayHttpTest {
             check(r.headers.get("Content-Encoding") == null,
                     "WorkBuddy upstream image body must never be gzip-compressed: " + r.headers);
             check(r.headers.get("User-Agent") != null && r.headers.get("User-Agent").equals("hy-image-3.5".equals(r.body.optString("model"))
-                    ? "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"
+                    ? WorkBuddyPolicy.AI_ELECTRON_UA
                     : "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"),
                     "upstream image receives WorkBuddy User-Agent");
 

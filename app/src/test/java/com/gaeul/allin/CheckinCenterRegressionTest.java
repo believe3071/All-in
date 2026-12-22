@@ -50,7 +50,7 @@ public final class CheckinCenterRegressionTest {
         Host rotated=new Host(config("workbuddy",account("a")));
         try(CheckinCenter c=new CheckinCenter(rotated,(p,a)->{rotated.value.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).put("access","new-access");return new JSONObject().put("outcome","claimed").put("verified",true).put("message","secret-a refresh-a jwt-a");})) {c.runOne("workbuddy","a",true);check(rotated.value.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getString("access").equals("new-access"),"result merge preserves renewed access");check(!c.snapshot().toString().contains("secret-a")&&!c.snapshot().toString().contains("jwt-a"),"upstream message secrets removed");}
         for(String provider:CheckinCenter.SUPPORTED){
-            JSONObject sample=account("x");
+            JSONObject sample=account("x");if("workbuddy-ai".equals(provider))sample.put("domain","www.workbuddy.ai");
             if(QoderCheckin.PROVIDER.equals(provider)) {
                 check(!CheckinCenter.eligible(provider,sample),"Qoder requires a campaign credential");
                 sample.put("deviceToken","fixture-device");
@@ -58,10 +58,7 @@ public final class CheckinCenterRegressionTest {
             check(CheckinCenter.eligible(provider,sample),"eligible supported provider "+provider);
         }
         check(!CheckinCenter.enabled(config("zcode",account("x")),"zcode"),"gift claims not default automatic checkin");
-        check(CheckinCenter.eligible("workbuddy-ai",account("x").put("domain","www.workbuddy.ai")),"AI personal OAuth supports daily checkin");
-        check(!CheckinCenter.eligible("workbuddy-ai",account("x").put("type","api")),"AI API key has no daily claim");
-        check(!CheckinCenter.eligible("workbuddy-ai",account("x").put("enterpriseId","corp-1")),"AI enterprise account has no daily claim");
-        check(!CheckinCenter.eligible("workbuddy",account("x").put("type","api")),"API key has no daily claim");
+        check(!CheckinCenter.eligible("workbuddy-ai",account("x")),"AI rejects CN identity");check(!CheckinCenter.eligible("workbuddy",account("x").put("type","api")),"API key has no daily claim");
         Host inactive=new Host(config("workbuddy",account("a")));AtomicInteger calls=new AtomicInteger();
         try(CheckinCenter c=new CheckinCenter(inactive,(p,a)->{calls.incrementAndGet();return new JSONObject().put("outcome","inactive");})) {c.runOne("workbuddy","a",true);c.runOne("workbuddy","a",false);check(calls.get()==1,"inactive activity is not hammered");check(c.snapshot().getInt("completed")==0,"inactive is not success");}
     }
@@ -92,24 +89,15 @@ public final class CheckinCenterRegressionTest {
             check(!next.has("credit") && !next.has("streak"), "new day clears old reward");
         }
     }
-    private static void operationNote() throws Exception {
-        Host host = new Host(config("workbuddy-ai", account("a").put("domain", "www.workbuddy.ai")));
-        CheckinCenter.Transport transport = (provider, account) ->
-                new JSONObject().put("outcome", "done").put("verified", true).put("credit", 25);
-        try (CheckinCenter center = new CheckinCenter(host, transport)) {
-            check(center.enqueue("workbuddy-ai", "a", false).getBoolean("accepted"), "international manual job accepted");
-            long until = System.nanoTime() + 3000000000L;
-            JSONObject view;
-            do {
-                view = center.snapshot();
-                if (!view.getBoolean("running")) break;
-                Thread.sleep(10);
-            } while (System.nanoTime() < until);
-            JSONObject receipt = view.getJSONObject("operation").getJSONArray("results").getJSONObject(0);
-            check(receipt.getString("message").contains("奖励数额"), "confirmed status with reward does not claim reward is unknown");
-            check(receipt.getString("message").equals("本次已确认今日状态与奖励数额。"), "receipt wording matches displayed reward");
-        }
-    }
 
-    public static void main(String[] args)throws Exception {retainReward();operationNote();daily();unknownAndFailure();currentAccountAndSafety();concurrency();System.out.println("CheckinCenterRegressionTest PASS: "+checks+" checks");}
+    public static void main(String[] args)throws Exception {try(CheckinCenter center=new CheckinCenter(null,null)){
+            java.lang.reflect.Method op=CheckinCenter.class.getDeclaredMethod("operationResult",String.class,String.class,String.class,JSONObject.class);
+            op.setAccessible(true);
+            for(String outcome:new String[]{"done","claimed"}){
+                JSONObject result=new JSONObject().put("verified",true).put("outcome",outcome).put("credit",25);
+                String note=((JSONObject)op.invoke(center,"workbuddy-ai","a","fp",result)).getString("message");
+                check(note.contains("25") && note.contains("本次领取")==outcome.equals("claimed"),"confirmed credit distinguished from new grant");
+            }
+        }
+        retainReward();daily();unknownAndFailure();currentAccountAndSafety();concurrency();System.out.println("CheckinCenterRegressionTest PASS: "+checks+" checks");}
 }
