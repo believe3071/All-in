@@ -54,7 +54,7 @@ public final class WorkBuddyChatRuleOrderingHttpTest {
     }
     static final Site[] SITES={
             new Site("workbuddy","https://copilot.tencent.com","WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"),
-            new Site("workbuddy-ai","https://www.workbuddy.ai","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36")
+            new Site("workbuddy-ai","https://www.workbuddy.ai","WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0")
     };
 
     // ------------------------------------------------------------------ documents
@@ -389,8 +389,8 @@ public final class WorkBuddyChatRuleOrderingHttpTest {
                 check(header(sent.headers,"X-Request-ID")!=null,site.provider+": request id is still written");
                 check("application/json".equals(header(sent.headers,"Content-Type")),
                         site.provider+": content type stays the transport's: "+header(sent.headers,"Content-Type"));
-                check("gzip".equals(header(sent.headers,"Content-Encoding")),
-                        site.provider+": the body is still the gateway's gzip: "
+                check(!sent.headers.containsKey("Content-Encoding"),
+                        site.provider+": official client sends plain JSON body: "
                         +header(sent.headers,"Content-Encoding"));
                 check("identity".equals(header(sent.headers,"Accept-Encoding")),
                         site.provider+": accept-encoding stays the policy's: "

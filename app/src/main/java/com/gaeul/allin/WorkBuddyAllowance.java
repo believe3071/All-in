@@ -153,9 +153,10 @@ final class WorkBuddyAllowance {
         String url=WorkBuddyAuth.origin(provider)+path;
         String key=a.optString("access",a.optString("token",""));
         if(key.isEmpty())throw new Failure("sign_in_required",false);
-        // Catalog header policy already validates account values and enterprise dual headers.
-        Map<String,String> headers=WorkBuddyPolicy.catalogHeaders(provider,WorkBuddyAuth.origin(provider)+"/v3/config",key,a);
+        // Official desktop AuthService header family (axios UA + client identity).
+        Map<String,String> headers=WorkBuddyPolicy.authServiceHeaders(provider,a);
         if(headers.isEmpty())throw new Failure("sign_in_required",false);
+        headers.put("Accept-Language","workbuddy-ai".equals(provider)?"en":"zh");
         HttpURLConnection c=null;
         try {
             c=factory.open(url); c.setInstanceFollowRedirects(false); c.setRequestMethod("POST");

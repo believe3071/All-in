@@ -20968,6 +20968,7 @@ public class GatewayServer extends NanoHTTPD {
                         payload.put("tool_choice",new JSONObject().put("type","function").put("function",new JSONObject().put("name",encodedChoice)));
                     harnessReport=new WorkBuddyHarnessPolicy.Report();
                     payload=WorkBuddyRequestPolicy.transform(payload, true, harnessReport);
+                    WorkBuddyPolicy.injectOfficialBodyFields(payload, "workbuddy-ai".equals(target.providerId));
                     RequestContext context=REQUEST_CONTEXT.get();
                     if(context!=null && !context.authScope.isEmpty() && target.apiKey!=null && !target.apiKey.isEmpty()
                             && target.upstreamModel!=null && payload.optJSONArray("tools")!=null) {
@@ -21193,11 +21194,6 @@ public class GatewayServer extends NanoHTTPD {
             }
             WorkBuddyGrowth.apply(target.providerId,payload,workbuddyHeaders.get("X-Conversation-ID"),null);
             byte[] requestBytes = payload.toString().getBytes("UTF-8");
-            if(isWorkBuddy) {
-                ByteArrayOutputStream compressed=new ByteArrayOutputStream();
-                try(java.util.zip.GZIPOutputStream gzip=new java.util.zip.GZIPOutputStream(compressed)){gzip.write(requestBytes);}
-                requestBytes=compressed.toByteArray();conn.setRequestProperty("Content-Encoding","gzip");
-            }
             conn.setFixedLengthStreamingMode(requestBytes.length);
             if(target.commercialCandidates!=null || "raccoon".equals(target.providerId) || !workbuddyHeaders.isEmpty() || "zcode".equals(target.providerId)) {
                 workBuddyPhase = Phase.OUTBOUND_ADMISSION;
