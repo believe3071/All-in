@@ -24363,17 +24363,35 @@ public class GatewayServer extends NanoHTTPD {
      */
     private Attempt forwardTraeV5(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                   PrivacyMasker.Session mask,ContextGuard.Result guard) {
-        Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
+        if(target.account==null) return null;
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
         final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
+        // The server binds some models to one agent_type: a 1005/5900000 answer on one type may be
+        // served on another. Tested on the 37 base models: solo_agent_lite serves 28, and
+        // solo_agent_remote the 4 more that answer at all (the remaining 5 stay 1005 "plan":5).
+        java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
+        types.add(TraeV5.agentType(target.upstreamModel));
+        types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
+        for(String type:types) {
+            Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext);
+            if(a!=null) return a;
+        }
+        if(ownsContext) req.close();
+        return null;
+    }
+
+    /** One v5 attempt with a fixed run_context.agent_type. Returns null while it is safe to abandon. */
+    private Attempt forwardTraeV5Once(RouteTarget target,JSONObject payload,boolean stream,String requested,
+                                      PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
+                                      String agentType,boolean ownsContext) {
+        Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false;
         try {
-            if(target.account==null) return null;
             JSONObject account=traeControl().lease(target.account.optString("id"),req);
             JSONObject all=account.optJSONObject("modelMeta");
             JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
             String displayName=meta==null?"":meta.optString("modelName","");
-            TraeV5.Prepared prepared=TraeV5.prepare(payload,account,target.upstreamModel,displayName);
+            TraeV5.Prepared prepared=TraeV5.prepare(payload,account,target.upstreamModel,displayName,agentType);
             conn=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeAuth.MODEL_HOST+"/api/agent/v5/generate");
             conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
             conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
@@ -24421,7 +24439,7 @@ public class GatewayServer extends NanoHTTPD {
             return null;
         } catch(Exception e) {
             return null;
-        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} if(ownsContext)req.close(); } }
+        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} if(req!=null&&conn!=null)req.detach(conn); } }
     }
 
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,

@@ -200,6 +200,12 @@ public final class TraeV5 {
 
     /** Build a stateless fresh v5 request (no context_id reuse) from an OpenAI chat payload. */
     static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName) throws Exception {
+        return prepare(payload, account, modelKey, displayName, null);
+    }
+
+    /** Same, with the run_context agent_type overridden (the server answers some models on one agent_type only). */
+    static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName,
+                            String agentTypeOverride) throws Exception {
         JSONArray messages = payload.optJSONArray("messages");
         if (messages == null) messages = new JSONArray();
         StringBuilder sys = new StringBuilder();
@@ -236,7 +242,8 @@ public final class TraeV5 {
                         : "\n\nContinue directly from the latest tool outputs above. Do NOT re-read files already shown in the transcript unless they changed.");
         }
 
-        JSONObject agent = new JSONObject().put("agent_type", agentType(modelKey))
+        String at = agentTypeOverride == null || agentTypeOverride.isEmpty() ? agentType(modelKey) : agentTypeOverride;
+        JSONObject agent = new JSONObject().put("agent_type", at)
                 .put("config_name", modelKey)
                 .put("model_name", displayName == null || displayName.isEmpty() ? modelKey : displayName);
         String effort = effortOf(payload);

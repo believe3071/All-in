@@ -41,6 +41,9 @@ public class TraeV5OfflineTest {
         JSONObject a1 = b1.getJSONObject("run_context").getJSONObject("agent");
         ok("solo_agent_remote".equals(a1.getString("agent_type")) && "Doubao-Seed-Code".equals(a1.getString("config_name")));
         ok("solo_agent_lite".equals(TraeV5.agentType("Kimi-K2")));
+        ok("solo_agent_lite".equals(TraeV5.agentType("qwen4-max")));
+        TraeV5.Prepared po = TraeV5.prepare(simple, account, "qwen4-max", "qwen4-max", "solo_agent_remote");
+        ok("solo_agent_remote".equals(po.body.getJSONObject("run_context").getJSONObject("agent").getString("agent_type")));
         ok(!b1.getJSONObject("turn").getString("session_id").isEmpty());
 
         // system prompt -> raw_rules + tools -> capabilities; multi-turn transcript inlined
