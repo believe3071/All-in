@@ -24389,6 +24389,90 @@ public class GatewayServer extends NanoHTTPD {
         return errorResponseWithDetail(out.status, detail);
     }
 
+    /**
+     * Trae CN web (www.trae.cn /api/remote/v1) SOLO agent chat: create a chat
+     * session with the OpenAI messages flattened into one query, then stream the
+     * task events through the classic TraeStream decoder (see TraeWeb.EventStream).
+     * Enabled unless config breaks the "traeWeb" switch; tests keep traeTestOrigin.
+     */
+    private Attempt forwardTraeWeb(RouteTarget target,JSONObject payload,boolean stream,String requested,
+                                   PrivacyMasker.Session mask,ContextGuard.Result guard) {
+        Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
+        final boolean ownsContext=REQUEST_CONTEXT.get()==null;
+        final RequestContext req=ownsContext?new RequestContext("trae-web",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
+        HttpURLConnection conn=null, events=null; TraeStream ts=null; boolean handoff=false;
+        try {
+            JSONObject account=traeControl().lease(target.account.optString("id"),req);
+            JSONObject body=TraeWeb.createBody(payload,account);
+            conn=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeWeb.ORIGIN+"/api/remote/v1/chat_sessions");
+            conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
+            conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
+            conn.setReadTimeout((int)Math.max(1,Math.min(120000,req==null?120000:req.remainingMillis())));
+            for(Map.Entry<String,String> h:TraeWeb.headers(account).entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
+            conn.setRequestProperty("Accept","application/json");
+            byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); conn.setFixedLengthStreamingMode(bytes.length);
+            if(req!=null){req.check();req.attach(conn);}
+            conn.connect();
+            if(req!=null)req.check();
+            out.sent=true;
+            try(OutputStream os=conn.getOutputStream()){os.write(bytes);}
+            int status=conn.getResponseCode();
+            String text=traeBodyText(conn,status>=400);
+            if(status<200||status>=300){ out.status=502; out.body="Trae 网页版会话创建失败（HTTP "+status+"）"; out.response=errorResponse(502,out.body); return out; }
+            JSONObject r=new JSONObject(text);
+            JSONObject d=r.optJSONObject("data");
+            String csid=d==null?"":d.optString("chat_session_id",""), mid=d==null?"":d.optString("message_id","");
+            if(r.optInt("code",-1)!=0 || csid.isEmpty() || mid.isEmpty()){ out.status=502; out.body="Trae 网页版会话创建失败"; out.response=errorResponse(502,out.body); return out; }
+            events=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeWeb.ORIGIN+"/api/remote/v1/chat_sessions/"+csid
+                    +"/events?reply_to_message_id="+java.net.URLEncoder.encode(mid,"UTF-8"));
+            events.setInstanceFollowRedirects(false); events.setRequestMethod("GET");
+            events.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
+            events.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
+            for(Map.Entry<String,String> h:TraeWeb.headers(account).entrySet()) events.setRequestProperty(h.getKey(),h.getValue());
+            events.setRequestProperty("Accept","text/event-stream");
+            if(req!=null)req.attach(events);
+            int es=events.getResponseCode();
+            if(es<200||es>=300){ out.status=502; out.body="Trae 网页版事件流连接失败（HTTP "+es+"）"; out.response=errorResponse(502,out.body); return out; }
+            InputStream in=events.getInputStream();
+            String enc=events.getContentEncoding();
+            if("gzip".equalsIgnoreCase(enc)) in=new java.util.zip.GZIPInputStream(in);
+            TraeUsage usage=new TraeUsage(U_ROW.get());
+            ts=new TraeStream(new TraeWeb.EventStream(in), payload.optJSONArray("tools"), requested, req, usage, 0, null);
+            try { ts.prime(); }
+            catch(TraeProtocol.UpstreamError rejected) { out.status=rejected.status; out.body=rejected.safeMessage+"（code "+rejected.code+"）"; out.ok=false;
+                if(out.status==429 && "4008".equals(rejected.code)) markTraeCreditLimit(out,target.account.optString("id"),true);
+                if(target.account!=null) markTraeRateLimit(out,target.account.optString("id"),rejected.code);
+                return out; }
+            usage.serve();
+            if(stream) {
+                Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(ts,requested,mask,guard,conn,false)
+                        :streamForwardResponse(ts,mask,guard,conn,out.modelRef,false);
+                final TraeStream heldStream=ts; final HttpURLConnection connRef=conn, evRef=events;
+                Runnable release=()->{try{heldStream.close();}catch(IOException ignored){}try{evRef.disconnect();}catch(Exception ignored){}try{connRef.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(connRef);if(ownsContext)req.close();};
+                if(req!=null)req.onClose(release);
+                response.setData(new OutboundStream(response.getData(),release,req));
+                response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
+            }
+            JSONObject result=ts.aggregate();
+            String text2=PrivacyMasker.unmaskText(result.toString(),mask);
+            JSONObject modified=new JSONObject(text2); JSONArray choices=modified.optJSONArray("choices");
+            JSONObject message=choices==null?null:choices.optJSONObject(0).optJSONObject("message");
+            JSONObject mw=configJson.optJSONObject("middleware");
+            if(message!=null) {String content=message.optString("content",""); String[] transformed=Middleware.applyThinkTags(content,message.optString("reasoning_content",""),mw);content=transformed[0];message.put("reasoning_content",transformed[1]);
+                if(Middleware.wordGuardEnabled(mw))content=Middleware.maskWords(content,mw); message.put("content",content);out.textOut=content;out.reasoningOut=message.optString("reasoning_content","");}
+            out.response=newFixedLengthResponse(Status.OK,"application/json; charset=UTF-8",toAnthropicBodyIfNeeded(modified.toString(),requested,false));
+            addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
+            out.ok=true;out.status=200;return out;
+        } catch(TraeProtocol.UpstreamError e) {
+            out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
+            if(target.account!=null) markTraeRateLimit(out,target.account.optString("id"),e.code);
+        } catch(Exception e) {
+            out.status=out.sent?502:400;out.localRejection=!out.sent;out.protocolFailure=out.sent;out.ok=false;
+            String m=e.getMessage(); out.body=(m==null||m.isEmpty())?"Trae 网页版请求失败":m;
+        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(events!=null)try{events.disconnect();}catch(Exception ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} if(ownsContext)req.close(); } }
+        return out;
+    }
+
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
@@ -24397,6 +24481,10 @@ public class GatewayServer extends NanoHTTPD {
         JSONArray rejections=new JSONArray();
         try {
             if(target.account==null) throw new IOException("account missing");
+            if(traeTestOrigin==null && configJson.optBoolean("traeWeb", true)) {
+                Attempt web=forwardTraeWeb(target,payload,stream,requested,mask,guard);
+                if(web!=null) return web;
+            }
             String selectedAccount=target.account.optString("id");
             Long rateUntil=traeRateUntil().get(selectedAccount);
             if(rateUntil!=null && rateUntil>System.currentTimeMillis()) {
