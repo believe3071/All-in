@@ -97,6 +97,30 @@ public class TraeV5OfflineTest {
         ok("{\"city\":\"bj\"}".equals(tc.getJSONObject(0).getJSONObject("function").getString("arguments")));
         ok("tool_calls".equals(rt.getJSONArray("choices").getJSONObject(0).getString("finish_reason")));
 
+        // v5 arguments_delta may be several concatenated JSON objects: merge them.
+        JSONObject na = new JSONObject(TraeV5.EventStream.normalizeToolArgs("{\"city\":\"bj\"}{\"days\":3}"));
+        ok("bj".equals(na.getString("city")) && na.getInt("days") == 3);
+        ok("{\"a\":1}".equals(TraeV5.EventStream.normalizeToolArgs("{\"a\":1}")));
+        ok("{}".equals(TraeV5.EventStream.normalizeToolArgs("  ")));
+
+        // an internal-only tool (ExperienceRecall) is auto-answered on the same context and continued
+        String exp1 = "event:context_config\ndata:{\"context_id\":\"ctx_9\"}\n\n"
+                + "event:history\ndata:{\"history\":{\"history_id\":\"h_1\"}}\n\n"
+                + "event:tool_call_delta\ndata:{\"index\":0,\"tool_call_id\":\"call_x\",\"tool_name\":\"ExperienceRecall\",\"arguments_delta\":\"{\\\"q\\\":1}\"}\n\n"
+                + "event:request_completion\ndata:{\"status\":\"completed\",\"finish_reason\":\"tool_calls\"}\n\n";
+        String exp2 = "event:output_text_delta\ndata:{\"delta\":\"好的\"}\n\n"
+                + "event:request_completion\ndata:{\"status\":\"completed\"}\n\n";
+        final JSONObject[] sent = {null};
+        TraeV5.Continuation cont = body -> { sent[0] = body; return input(exp2); };
+        JSONObject turn = new JSONObject().put("session_id","s1").put("conversation_id","s1").put("user_message_id","u1").put("agent_run_id","a1");
+        JSONObject re = TraeStream.aggregate(new TraeV5.EventStream(input(exp1), p2.toolMap.fullToOrig, cont, turn),
+                new JSONArray().put(tool("get_weather")).put(tool("get_time")), "m", null, null);
+        ok("好的".equals(re.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")));
+        ok(sent[0] != null && "ctx_9".equals(sent[0].getString("context_id")));
+        JSONObject tr0 = sent[0].getJSONObject("input").getJSONObject("tool_results").getJSONArray("results").getJSONObject(0);
+        ok("call_x".equals(tr0.getString("tool_call_id")) && "ExperienceRecall".equals(tr0.getString("tool_name")));
+        ok("s1".equals(sent[0].getJSONObject("turn").getString("session_id")));
+
         System.out.println("TraeV5OfflineTest OK");
     }
 }

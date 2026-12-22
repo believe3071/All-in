@@ -24386,6 +24386,7 @@ public class GatewayServer extends NanoHTTPD {
                                       String agentType,boolean ownsContext) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false;
+        java.util.List<HttpURLConnection> contConns=new java.util.ArrayList<>();
         try {
             JSONObject account=traeControl().lease(target.account.optString("id"),req);
             JSONObject all=account.optJSONObject("modelMeta");
@@ -24413,16 +24414,40 @@ public class GatewayServer extends NanoHTTPD {
             InputStream in=conn.getInputStream(); String enc=conn.getContentEncoding();
             if("gzip".equalsIgnoreCase(enc)) in=new java.util.zip.GZIPInputStream(in);
             else if(enc!=null && !enc.isEmpty() && !"identity".equalsIgnoreCase(enc)) return null;
+            // v5 internal tools (ExperienceRecall / ToolSearch) are not the client's tools: auto-answer
+            // them with a synthetic tool result on the same context_id and keep reading (max 2 hops).
+            final JSONObject contTurn=prepared.body.getJSONObject("turn");
+            TraeV5.Continuation continuation=body->{
+                try {
+                HttpURLConnection c=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeAuth.MODEL_HOST+"/api/agent/v5/generate");
+                c.setInstanceFollowRedirects(false); c.setRequestMethod("POST"); c.setDoOutput(true);
+                c.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
+                c.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
+                for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) c.setRequestProperty(h.getKey(),h.getValue());
+                c.setRequestProperty("Accept-Encoding","gzip"); c.setRequestProperty("Connection","close");
+                byte[] bb=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); c.setFixedLengthStreamingMode(bb.length);
+                if(req!=null){req.check();req.attach(c);}
+                c.connect();
+                try(OutputStream os=c.getOutputStream()){os.write(bb);}
+                int st=c.getResponseCode();
+                if(st<200||st>=300){ try{c.disconnect();}catch(Exception ignored){} throw new IOException("v5 continuation HTTP "+st); }
+                InputStream ci=c.getInputStream(); String cenc=c.getContentEncoding();
+                if("gzip".equalsIgnoreCase(cenc)) ci=new java.util.zip.GZIPInputStream(ci);
+                contConns.add(c);
+                return ci;
+                } catch(IOException ioe){ throw ioe; }
+                catch(Exception e){ throw new IOException(e); }
+            };
             TraeUsage usage=new TraeUsage(U_ROW.get());
-            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig),payload.optJSONArray("tools"),requested,req,usage,0,null);
+            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn),payload.optJSONArray("tools"),requested,req,usage,0,null);
             try { ts.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { return null; }
             usage.serve();
             if(stream) {
                 Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(ts,requested,mask,guard,conn,false)
                         :streamForwardResponse(ts,mask,guard,conn,out.modelRef,false);
-                final TraeStream heldStream=ts; final HttpURLConnection connRef=conn;
-                Runnable release=()->{try{heldStream.close();}catch(IOException ignored){}try{connRef.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(connRef);if(ownsContext)req.close();};
+                final TraeStream heldStream=ts; final HttpURLConnection connRef=conn; final java.util.List<HttpURLConnection> contRefs=contConns;
+                Runnable release=()->{try{heldStream.close();}catch(IOException ignored){}try{connRef.disconnect();}catch(Exception ignored){}for(HttpURLConnection c:contRefs){try{c.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(c);}if(req!=null)req.detach(connRef);if(ownsContext)req.close();};
                 if(req!=null)req.onClose(release);
                 response.setData(new OutboundStream(response.getData(),release,req));
                 response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
@@ -24441,7 +24466,7 @@ public class GatewayServer extends NanoHTTPD {
             return null;
         } catch(Exception e) {
             return null;
-        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} if(req!=null&&conn!=null)req.detach(conn); } }
+        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} for(HttpURLConnection c:contConns){try{c.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(c);} if(req!=null&&conn!=null)req.detach(conn); } }
     }
 
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,

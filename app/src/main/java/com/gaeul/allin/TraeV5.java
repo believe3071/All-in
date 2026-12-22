@@ -2,6 +2,7 @@ package com.gaeul.allin;
 
 import com.gaeul.allin.json.JSONArray;
 import com.gaeul.allin.json.JSONObject;
+import com.gaeul.allin.json.JSONTokener;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -198,6 +199,11 @@ public final class TraeV5 {
         ToolMap toolMap;
     }
 
+    /** Opens another /api/agent/v5/generate stream for an internal-tool continuation (same account). */
+    public interface Continuation {
+        InputStream open(JSONObject body) throws IOException;
+    }
+
     /** Build a stateless fresh v5 request (no context_id reuse) from an OpenAI chat payload. */
     static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName) throws Exception {
         return prepare(payload, account, modelKey, displayName, null);
@@ -286,8 +292,14 @@ public final class TraeV5 {
      * token_usage -> token_usage; request_completion -> "done".
      */
     static final class EventStream extends InputStream {
-        private final BufferedReader reader;
+        private BufferedReader reader;
         private final Map<String, String> fullToOrig;
+        private final Set<String> declaredNames;
+        private final Continuation continuation;
+        private final JSONObject turn;
+        private String contextId = "";
+        private final JSONArray historyIds = new JSONArray();
+        private int hops;
         private final LinkedHashMap<String, Slot> slots = new LinkedHashMap<>();
         private JSONObject usage;
         private byte[] buf = new byte[0];
@@ -297,8 +309,15 @@ public final class TraeV5 {
         static final class Slot { String id = "", name = "", args = ""; }
 
         EventStream(InputStream in, Map<String, String> fullToOrig) {
+            this(in, fullToOrig, null, null);
+        }
+
+        EventStream(InputStream in, Map<String, String> fullToOrig, Continuation continuation, JSONObject turn) {
             this.reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
             this.fullToOrig = fullToOrig == null ? Collections.<String, String>emptyMap() : fullToOrig;
+            this.declaredNames = new HashSet<>(this.fullToOrig.values());
+            this.continuation = continuation;
+            this.turn = turn;
         }
 
         private void append(byte[] add) {
@@ -344,12 +363,103 @@ public final class TraeV5 {
             if (slots.isEmpty()) return;
             JSONArray arr = new JSONArray(); int idx = 0;
             for (Slot s : slots.values()) {
-                String args = s.args.trim().isEmpty() ? "{}" : s.args;
+                String args = normalizeToolArgs(s.args);
                 String id = s.id.isEmpty() ? ("call_" + UUID.randomUUID().toString().replace("-", "")) : s.id;
                 arr.put(new JSONObject().put("index", idx++).put("id", id).put("type", "function")
                         .put("function", new JSONObject().put("name", restore(s.name)).put("arguments", args)));
             }
             emitEvent("output", new JSONObject().put("tool_calls", arr));
+        }
+
+        /**
+         * v5 may stream tool arguments as several concatenated JSON-object deltas
+         * (e.g. {"city":"bj"}{"days":3}). Merge them like the reference client; a single
+         * valid object is returned untouched.
+         */
+        static String normalizeToolArgs(String args) {
+            String text = args == null ? "" : args.trim();
+            if (text.isEmpty()) return "{}";
+            try {
+                JSONTokener one = new JSONTokener(text);
+                Object v = one.nextValue();
+                if (v instanceof JSONObject && one.nextClean() == 0) return text;
+            } catch (Exception notSingle) { }
+            try {
+                JSONTokener tok = new JSONTokener(text);
+                JSONObject merged = new JSONObject();
+                int count = 0;
+                while (true) {
+                    Object v = tok.nextValue();
+                    if (v == null) break;
+                    if (!(v instanceof JSONObject)) return text;
+                    mergeArgs(merged, (JSONObject) v);
+                    count++;
+                    if (tok.nextClean() == 0) break;
+                    tok.back();
+                }
+                if (count >= 2) return merged.toString();
+            } catch (Exception bad) { }
+            return text;
+        }
+
+        private static void mergeArgs(JSONObject dst, JSONObject delta) {
+            java.util.Iterator<String> it = delta.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                Object v = delta.opt(k);
+                if (!dst.has(k)) { dst.put(k, v); continue; }
+                Object prev = dst.opt(k);
+                if (prev instanceof String && v instanceof String) dst.put(k, (String) prev + (String) v);
+                else if (prev instanceof JSONObject && v instanceof JSONObject) mergeArgs((JSONObject) prev, (JSONObject) v);
+                else if (prev instanceof JSONArray && v instanceof JSONArray) {
+                    JSONArray a = (JSONArray) prev;
+                    for (int i = 0; i < ((JSONArray) v).length(); i++) a.put(((JSONArray) v).opt(i));
+                } else dst.put(k, v);
+            }
+        }
+
+        private static boolean containsId(JSONArray a, String id) {
+            for (int i = 0; i < a.length(); i++) if (id.equals(a.optString(i, ""))) return true;
+            return false;
+        }
+
+        /** True when every streamed tool slot targets a Trae-internal tool the client never declared. */
+        private boolean internalOnly() {
+            if (slots.isEmpty()) return false;
+            for (Slot s : slots.values()) {
+                if (s.name.isEmpty()) return false;
+                if (declaredNames.contains(s.name) || declaredNames.contains(restore(s.name))) return false;
+                if (fullToOrig.containsKey(s.name)) return false;
+            }
+            return true;
+        }
+
+        private static String internalResultText(String mappedName) {
+            if ("ExperienceRecall".equals(mappedName))
+                return "No internal record available. Proceed directly using the user's provided tools.";
+            return "This client cannot run " + mappedName + ". Call the provided tools directly instead.";
+        }
+
+        /** Reply to an internal-only tool call with a synthetic tool result and read the next round. */
+        private boolean continueInternal() throws IOException {
+            if (continuation == null || contextId.isEmpty() || historyIds.length() == 0 || hops >= 2) return false;
+            JSONArray results = new JSONArray();
+            for (Slot s : slots.values()) {
+                String text = internalResultText(s.name.isEmpty() ? "ToolSearch" : s.name);
+                results.put(new JSONObject().put("tool_call_id", s.id).put("tool_name", s.name)
+                        .put("status", "success").put("content", text).put("output", text));
+            }
+            JSONObject body = new JSONObject()
+                    .put("context_id", contextId)
+                    .put("history_id_list", historyIds)
+                    .put("turn", turn)
+                    .put("input", new JSONObject().put("tool_results", new JSONObject().put("results", results)));
+            InputStream next = continuation.open(body);
+            try { reader.close(); } catch (IOException ignored) { }
+            reader = new BufferedReader(new InputStreamReader(next, StandardCharsets.UTF_8));
+            slots.clear();
+            hops++;
+            return true;
         }
 
         private void emitDone() {
@@ -398,6 +508,13 @@ public final class TraeV5 {
 
                 if ("reasoning_delta".equals(ev)) { emitDelta(d.optString("delta", ""), true); continue; }
                 if ("output_text_delta".equals(ev)) { emitDelta(d.optString("delta", ""), false); continue; }
+                if ("context_config".equals(ev)) { String cid = d.optString("context_id", ""); if (!cid.isEmpty()) contextId = cid; continue; }
+                if ("history".equals(ev)) {
+                    JSONObject h = d.optJSONObject("history");
+                    String hid = h == null ? "" : h.optString("history_id", "");
+                    if (!hid.isEmpty() && !containsId(historyIds, hid)) historyIds.put(hid);
+                    continue;
+                }
                 if ("tool_call_delta".equals(ev)) {
                     String tcid = d.optString("tool_call_id", "");
                     if (tcid.isEmpty()) tcid = d.optString("id", "");
@@ -417,6 +534,20 @@ public final class TraeV5 {
                 }
                 if ("error".equals(ev)) { emitEvent("error", d); ended = true; continue; }
                 if ("request_completion".equals(ev)) {
+                    if (internalOnly() && hops < 2) {
+                        try { if (continueInternal()) continue; }
+                        catch (Exception cont) {
+                            emitEvent("error", new JSONObject().put("code", "500").put("message", "v5 internal-tool continuation failed"));
+                            ended = true; continue;
+                        }
+                    }
+                    if (internalOnly()) {
+                        StringBuilder names = new StringBuilder();
+                        for (Slot s : slots.values()) { if (names.length() > 0) names.append(','); names.append(s.name); }
+                        emitEvent("error", new JSONObject().put("code", "4001")
+                                .put("message", "Trae v5 只暴露内部工具 " + names + "，当前通道不支持该模型的工具调用"));
+                        ended = true; continue;
+                    }
                     emitToolCalls();
                     String fr = d.optString("finish_reason", "");
                     emitEvent("done", new JSONObject().put("finish_reason", fr.isEmpty() ? "stop" : fr));
