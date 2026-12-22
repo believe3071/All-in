@@ -196,7 +196,6 @@ public class GatewayServer extends NanoHTTPD {
             if(requestWatchdog!=null) { requestWatchdog.shutdownNow(); requestWatchdog=null; }
         }
         for(java.util.concurrent.ScheduledFuture<?> f:futures) f.cancel(false);
-        GatewayQuirksBridge bridge=quirksBridge; if(bridge!=null) bridge.close();
         if(outboundLimiter!=null) outboundLimiter.stop();
         if(heldWorkers!=null) heldWorkers.shutdownNow();
         if(catalogRefresh!=null) catalogRefresh.close();
@@ -1002,10 +1001,6 @@ public class GatewayServer extends NanoHTTPD {
     void setDeepSeekTransportForTests(DeepSeekWeb.Transport transport) { deepSeekTransport=transport; }
     private final File configFile;
     private volatile boolean backupRetired;
-    private volatile ProviderQuirks.Snapshot quirksSnapshot;
-    private volatile GatewayQuirksBridge quirksBridge;
-    private volatile String quirksUpdateUnavailable="disabled";
-    private volatile String quirksLoadError;
     private volatile SessionAffinity affinity = new SessionAffinity();
     private synchronized SessionAffinity affinity() { if(affinity==null) affinity=new SessionAffinity(); return affinity; }
     private volatile ConversationHistory historyAffinity;
@@ -5048,26 +5043,6 @@ public class GatewayServer extends NanoHTTPD {
         persistConfigStrict(copy);
     }
 
-    private synchronized void loadBuiltinQuirks() {
-        if (quirksSnapshot!=null || quirksLoadError!=null || stopping) return;
-        if (context==null) { quirksLoadError="context unavailable"; return; }
-        try (InputStream in=context.getAssets().open("default_quirks.json"); java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
-            byte[] buf=new byte[4096]; int n,total=0;
-            while((n=in.read(buf))!=-1) { total+=n; if(total>ProviderQuirks.MAX_BYTES) throw new IOException("rules too large"); out.write(buf,0,n); }
-            byte[] builtin=out.toByteArray();
-            quirksSnapshot=ProviderQuirks.parse(builtin);
-            if(android.os.Build.VERSION.SDK_INT<26) quirksUpdateUnavailable="unsupported";
-            else try { quirksBridge=GatewayQuirksBridge.create(context,builtin); }
-            catch(Exception invalid) { quirksUpdateUnavailable="configuration_invalid"; }
-        } catch(Exception e) { quirksLoadError="builtin rules unavailable or invalid"; }
-    }
-    private ProviderQuirks.Snapshot currentQuirksSnapshot() {
-        GatewayQuirksBridge bridge=quirksBridge; return bridge==null?quirksSnapshot:bridge.snapshot();
-    }
-    private JSONObject quirksUpdateStatus() throws Exception {
-        GatewayQuirksBridge bridge=quirksBridge;
-        return bridge==null?new JSONObject().put("enabled",false).put("result",quirksUpdateUnavailable):bridge.status();
-    }
     private synchronized void configChangedAffinity() { affinityEpoch++; affinity().clear(); if(historyAffinity!=null)historyAffinity.clear(); }
 
 
@@ -6936,8 +6911,8 @@ public class GatewayServer extends NanoHTTPD {
         GatewayService.noteStartupStep("privacy");
         initializePrivacy(context.getFilesDir());
         this.configFile = new File(context.getFilesDir(), "config.json");
-        GatewayService.noteStartupStep("quirks");
-        loadBuiltinQuirks();
+        // Discard only the obsolete signed cache. Never read it, even if deletion fails.
+        try { context.deleteFile("quirks-lkg.bin"); } catch (RuntimeException ignored) { }
         this.watchdogFile = new File(context.getFilesDir(), "watchdog.json");
         GatewayService.noteStartupStep("cred");
         GatewayAuthKeyHolder.init(context.getFilesDir());
@@ -8978,7 +8953,7 @@ public class GatewayServer extends NanoHTTPD {
             String explicitSession = pickSession(session.getHeaders());
             String presented = presentedKey(session);
             request=new RequestContext(session.getUri(),NetworkPolicy.capture(),
-                    RequestTiming.requestMillis(failover), currentQuirksSnapshot(), affinity().fingerprint(explicitSession), affinity().fingerprint(presented.isEmpty()?"local-anonymous":presented), affinityEpoch);
+                    RequestTiming.requestMillis(failover), affinity().fingerprint(explicitSession), affinity().fingerprint(presented.isEmpty()?"local-anonymous":presented), affinityEpoch);
             request.copilotConversationScope = copilotConversationScope(session, presented, explicitSession);
         } catch (RuntimeException | Error failed) {
             gate.leave();
@@ -9883,19 +9858,6 @@ public class GatewayServer extends NanoHTTPD {
                     try { persistConfigStrict(updated); advanceProviderStateRevision("affinity-settings"); } catch(IOException e) { return errorResponse(500,"Affinity settings save failed"); }
                     return jsonResponse(affinitySettingsResponse());
                 }
-            }
-            if("/api/quirks".equals(uri)) {
-                if(!"GET".equalsIgnoreCase(method)) return errorResponse(405,"Method not allowed");
-                loadBuiltinQuirks(); ProviderQuirks.Snapshot q=currentQuirksSnapshot();
-                return jsonResponse(new JSONObject().put("version",q==null?JSONObject.NULL:q.ruleVersion)
-                    .put("source",q==null?JSONObject.NULL:q.source).put("ruleCount",q==null?0:q.ruleCount())
-                    .put("schema",q==null?JSONObject.NULL:q.schemaVersion).put("engine",q==null?JSONObject.NULL:q.engineVersion)
-                    .put("loadError",quirksLoadError==null?JSONObject.NULL:quirksLoadError).put("update",quirksUpdateStatus()));
-            }
-            if("/api/quirks/check".equals(uri)) {
-                if(!"POST".equalsIgnoreCase(method)) return errorResponse(405,"Method not allowed");
-                loadBuiltinQuirks(); GatewayQuirksBridge bridge=quirksBridge;
-                return jsonResponse(bridge==null?quirksUpdateStatus():bridge.check());
             }
             if("/api/resilience".equals(uri)) {
                 if("GET".equalsIgnoreCase(method)) return jsonResponse(resilienceSettingsResponse());
@@ -16885,86 +16847,6 @@ public class GatewayServer extends NanoHTTPD {
             } return null;
         } finally { t.apiKey=prior; t.commercialCredential=old; }
     }
-    /**
-     * Compatibility headers for the domestic native Messages binding, read from the request's own
-     * snapshot ({@link RequestContext#quirks}) and matched against the exact URL this transport
-     * posts to. The protocol identity stays "anthropic" because that is the binding row the engine
-     * publishes for this destination ({@code workbuddy} / {@code anthropic} / {@code /v1/messages});
-     * a rule for the chat route cannot reach this one, and a rule for this one cannot reach chat.
-     */
-    private static java.util.Map<String,String> nativeMessagesQuirkHeaders(RequestContext request,RouteTarget target) {
-        if(request==null || request.quirks==null || target==null) return java.util.Collections.emptyMap();
-        return request.quirks.headers(target.providerId,"anthropic",WorkBuddyNativePolicy.URL);
-    }
-    /**
-     * The names a chat rule may restyle once the vendor identity is in place: the engine's chat
-     * vocabulary, which is the v1 static set ({@code User-Agent}, {@code X-Requested-With},
-     * {@code X-Product}, {@code X-Agent-Intent}, {@code X-Agent-Purpose}, {@code X-Agent-Type},
-     * {@code X-Auth-Refresh-Source}) plus the client fingerprint that {@code WorkBuddyPolicy}
-     * writes statically for this route ({@code X-IDE-Type/Name/Version}, {@code X-Agent-Runtime},
-     * the {@code X-Stainless-*} runtime block and {@code Accept}). Nothing else is reachable, so a
-     * rule applied here can never touch {@code Authorization}, {@code Proxy-Authorization},
-     * {@code Cookie}, {@code X-API-Key}, {@code X-User-Id}, {@code X-Domain},
-     * {@code X-Conversation-ID}, {@code X-Conversation-Request-ID}, {@code X-Request-ID},
-     * {@code anthropic-version}, {@code X-Forwarded-For} or the transport framing and encoding
-     * headers ({@code Host}, {@code Connection}, {@code Content-Type}, {@code Content-Length},
-     * {@code Content-Encoding}, {@code Transfer-Encoding}, {@code Accept-Encoding}).
-     *
-     * <p>{@code Accept} is in the set because the policy already writes it statically for this
-     * route ({@code application/json}) and it only states a preference about the reply; how the
-     * body itself is framed and encoded stays entirely outside the vocabulary.
-     *
-     * <p>Kept here rather than read from the snapshot so that this write is safe even if a future
-     * document is ever wider than the parser allows: the parser's allowlist is the contract, and
-     * this is the second half of it. Engine 1 documents keep the original order and therefore keep
-     * restyling only what {@code WorkBuddyPolicy} does not write; this set is the writer's ceiling
-     * for the newer order, where every name a rule omits keeps the policy value.
-     */
-    private static final java.util.Set<String> CHAT_RULE_HEADERS=java.util.Collections.unmodifiableSet(
-            new java.util.LinkedHashSet<>(java.util.Arrays.asList("accept","user-agent","x-requested-with",
-                    "x-product","x-ide-type","x-ide-name","x-ide-version","x-agent-intent","x-agent-purpose",
-                    "x-agent-type","x-agent-runtime","x-auth-refresh-source","x-stainless-retry-count",
-                    "x-stainless-timeout","x-stainless-lang","x-stainless-package-version","x-stainless-os",
-                    "x-stainless-arch","x-stainless-runtime","x-stainless-runtime-version")));
-
-    /**
-     * Whether this request's rules are applied after the vendor identity instead of before it.
-     *
-     * <p>{@code WorkBuddyPolicy} writes the whole WorkBuddy fingerprint — user agent, product,
-     * agent intent, conversation ids, credentials — for every chat request. Applying a rule before
-     * that call let the policy overwrite almost everything the rule named, so a schema 2 document
-     * could be signed, accepted, and still have no effect. Engine 2 documents are therefore applied
-     * afterwards. Engine 1 documents keep the original order deliberately: their signed meaning was
-     * "restyle what the policy does not write", and moving them would change what an already
-     * published document does.
-     * {@code minimumEngineVersion} is the discriminator because it is what the document itself
-     * declares; {@link ProviderQuirks#ENGINE_VERSION} only says what this build understands.
-     */
-    private static boolean chatRulesApplyAfterIdentity(RequestContext request,boolean isWorkBuddy) {
-        if(!isWorkBuddy || request==null || request.quirks==null) return false;
-        return request.quirks.minimumEngineVersion>=2;
-    }
-
-    /** Applies the {@link #CHAT_RULE_HEADERS} subset only; every other name is ignored. */
-    private static void applyChatRuleHeaders(HttpURLConnection conn,Map<String,String> headers) {
-        if(headers==null || headers.isEmpty()) return;
-        for(java.util.Map.Entry<String,String> h:headers.entrySet()) {
-            String name=h.getKey()==null?"":h.getKey().trim();
-            String value=h.getValue();
-            if(!CHAT_RULE_HEADERS.contains(name.toLowerCase(java.util.Locale.ROOT))) continue;
-            if(value==null || value.isEmpty() || value.length()>256) continue;
-            boolean printable=true;
-            for(int i=0;i<value.length();i++) { char c=value.charAt(i); if(c<0x20||c>0x7e) {printable=false;break;} }
-            if(!printable) continue;
-            conn.setRequestProperty(name,value);
-        }
-    }
-
-    private static void applyQuirkHeaders(HttpURLConnection conn, Map<String,String> headers) {
-        if(headers.isEmpty()) return;
-        conn.setInstanceFollowRedirects(false);
-        for(Map.Entry<String,String> h:headers.entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
-    }
     private static boolean affinitySemanticComplete(String raw, String protocol) {
         try { JSONObject j=new JSONObject(raw); if(j.has("error") && !j.isNull("error")) return false;
             if("anthropic".equals(protocol)) return j.optJSONArray("content")!=null && !j.optString("stop_reason","").isEmpty() && !"null".equals(j.optString("stop_reason",""));
@@ -17314,18 +17196,8 @@ public class GatewayServer extends NanoHTTPD {
                 || "minimax-code".equals(target.providerId));
     }
 
-    /** {@code ZCodeAnthropic.DEFAULT_MAX_TOKENS}: the one constant a signed rule may stand in for. */
     private static final int ANTHROPIC_OUTPUT_FALLBACK=16384;
 
-    /**
-     * The signed reply limit this request was admitted with, or 0 when the document names none for
-     * exactly this provider and model. The snapshot is the request's own, so a request keeps the
-     * value it started with even if a newer document is published while it is in flight.
-     */
-    private static int quirksOutputDefault(RequestContext request,RouteTarget target) {
-        if(request==null || request.quirks==null || target==null) return 0;
-        return request.quirks.outputDefault(target.providerId,target.upstreamModel);
-    }
 
     /**
      * The limit a client or the middleware named for this request, or 0 when neither named one.
@@ -17341,37 +17213,6 @@ public class GatewayServer extends NanoHTTPD {
     private static int namedOutputLimit() {
         Integer named=CLIENT_OUTPUT_LIMIT.get();
         return named==null?0:named.intValue();
-    }
-
-    /**
-     * The reply limit a signed rule may supply to an Anthropic *translation*, or 0 to leave the
-     * decision to the code that called this.
-     *
-     * <p>A rule value is a default, never an override, so every one of these must hold:
-     * <ul>
-     *   <li>{@code anthropicDestination}: the body is being translated into Anthropic Messages.
-     *       Plain ZCode chat sends {@code /chat/completions}, so there is nothing to default;</li>
-     *   <li>neither the client nor the middleware named a limit — see {@link #namedOutputLimit()}.
-     *       An existing value of exactly {@code 16384} is just as authoritative as any other, which
-     *       is why the rule never matches on the number alone;</li>
-     *   <li>the client is not already speaking Anthropic: on a native direct request the body is
-     *       the client's own Messages document, and an omitted {@code max_tokens} stays omitted
-     *       (or is filled by the catalog), never by a rule;</li>
-     *   <li>the real catalog and the verified/built-in capability tables name no limit.
-     *       {@link #catalogOutputDefault} folds all three and answers 0 only when none has one,
-     *       which is exactly the case that would otherwise fall back to the generic constant. Its
-     *       answer is passed in, so the caller and this check cannot disagree about it.</li>
-     * </ul>
-     * Guard is not consulted here: every caller applies its own cap exactly as it did before, so a
-     * rule can neither widen nor lift one.
-     */
-    private static int anthropicTranslationRuleDefault(RequestContext request,RouteTarget target,
-            boolean anthropicDestination,int catalogDefault) {
-        if(target==null || !anthropicDestination) return 0;
-        if(Boolean.TRUE.equals(NATIVE_DIRECT_ALLOWED.get()) && NATIVE_REQUEST.get()!=null) return 0;
-        if(namedOutputLimit()>0) return 0;
-        if(catalogDefault>0) return 0;
-        return quirksOutputDefault(request,target);
     }
 
     private int effectiveOutputLimit(RouteTarget target, JSONObject payload, ContextGuard.Config guard) {
@@ -17395,11 +17236,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean plainZCodeChat=zCodeRoute && !anthropicOutputRoute(target);
         int value=plainZCodeChat?0:catalogOutputDefault(target);
         if(value<=0 && anthropicOutputRoute(target)) {
-            // A signed rule stands in for the generic translation constant, and only here: a client
-            // value, the catalog, a verified/built-in capability and Guard all keep precedence, and
-            // a plain chat route never reaches this line.
-            value=anthropicTranslationRuleDefault(REQUEST_CONTEXT.get(),target,true,catalogOutputDefault(target));
-            if(value<=0) value=ANTHROPIC_OUTPUT_FALLBACK;
+            value=ANTHROPIC_OUTPUT_FALLBACK;
         }
         if(guardCap>0) value=value>0?Math.min(value,guardCap):guardCap;
         return value;
@@ -19917,22 +19754,6 @@ public class GatewayServer extends NanoHTTPD {
         AnthropicReasoningPolicy.validateOutputCompatibility(anthropic);
     }
 
-    /**
-     * The native Messages relay's equivalent of the ZCode translation fallback: the converted body
-     * already carries {@code 16384} when neither the client nor a catalog entry named a limit, and a
-     * signed rule may stand in for exactly that value. Guard is applied here because the conversion
-     * already finished; every other value (client, catalog, capability, Guard) is left untouched.
-     */
-    private void applyAnthropicTranslationOutputDefault(JSONObject nativeBody, RouteTarget target,
-            ContextGuard.Config guard, int catalogDefault) {
-        if(nativeBody==null || nativeBody.optInt("max_tokens",0)!=ANTHROPIC_OUTPUT_FALLBACK) return;
-        int limit=anthropicTranslationRuleDefault(REQUEST_CONTEXT.get(),target,true,catalogDefault);
-        if(limit<=0) return;
-        int guardCap=guard!=null && guard.enabled ? guard.maxOutputTokens : 0;
-        if(guardCap>0) limit=Math.min(limit,guardCap);
-        nativeBody.put("max_tokens",limit);
-    }
-
     private static void applyAnthropicOutputDefault(JSONObject nativeBody, JSONObject projected, int modelDefault) {
         if(nativeBody==null || nativeBody.optInt("max_tokens",0)>0) return;
         int limit=positiveOutputLimit(projected);
@@ -20029,11 +19850,6 @@ public class GatewayServer extends NanoHTTPD {
         out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         out.stopFallback=true;
         final RequestContext request=REQUEST_CONTEXT.get();
-        // The compatibility values for this destination are resolved once, from the snapshot this
-        // logical request was admitted with, before any physical send. A resend after a signature
-        // refusal therefore carries exactly the same fingerprint as the send it follows, even if a
-        // newer rules document was published in between.
-        final java.util.Map<String,String> ruleHeaders=nativeMessagesQuirkHeaders(request,target);
         WorkBuddyNativeTransport.Response transportResponse=null;
         final JSONObject metadata=WorkBuddyNativePolicy.catalogEntry(target.catalogMetadata,target.upstreamModel);
         try {
@@ -20049,10 +19865,7 @@ public class GatewayServer extends NanoHTTPD {
                 nativeBody=WorkBuddyNativePolicy.fromOpenAIChat(payload,target.upstreamModel,metadata,false,null);
             }
             applyAnthropicOutputLimit(nativeBody,effectiveOutputLimit(target,payload,guardCfg));
-            // One catalog answer for both fillers, so the rule's gate and the generic default can
-            // never disagree about whether this model already has a limit of its own.
             int nativeCatalogDefault=catalogOutputDefault(target);
-            applyAnthropicTranslationOutputDefault(nativeBody,target,guardCfg,nativeCatalogDefault);
             applyAnthropicOutputDefault(nativeBody,payload,nativeCatalogDefault);
             JSONObject middleware=configJson.optJSONObject("middleware");
             if(wantsAnthropicOut() && (Middleware.wordGuardEnabled(middleware) || Middleware.thinkTagsEnabled(middleware)))
@@ -20073,7 +19886,7 @@ public class GatewayServer extends NanoHTTPD {
                 WorkBuddyNativeTransport.Request nativeRequest=new WorkBuddyNativeTransport.Request(
                         target.providerId,target.upstreamModel,target.apiKey,target.account,U_SESSION.get(),bodyForSend,
                         metadata,true,clientWantsStream,guardCfg.connectTimeoutSeconds*1000,
-                        guardCfg.requestTimeoutSeconds*1000,result.report,NATIVE_HEADERS.get(),ruleHeaders,new WorkBuddyNativeTransport.BeforeDispatch() {
+                        guardCfg.requestTimeoutSeconds*1000,result.report,NATIVE_HEADERS.get(),new WorkBuddyNativeTransport.BeforeDispatch() {
                             @Override public void run(HttpURLConnection connection) throws IOException {
                                 prepareNativeSend(target,request,result,connection);
                             }
@@ -21168,7 +20981,7 @@ public class GatewayServer extends NanoHTTPD {
 
             final String chatPassthroughAccept = (!wantsAnthropicOut() && RESP_REQUEST.get() == null) ? CLIENT_ACCEPT.get() : null;
             if (target.customProvider != null) {
-                /* CustomProvider headers & auth applied once below after quirk headers. */
+                /* CustomProvider headers & auth applied once below. */
             } else if (target.isAnthropic) {
                 conn.setRequestProperty("x-api-key", target.apiKey);
                 conn.setRequestProperty("anthropic-version", "2023-06-01");
@@ -21216,10 +21029,6 @@ public class GatewayServer extends NanoHTTPD {
             // written for engine 2 is applied *after* the vendor identity below, so the names it
             // names actually take effect; an engine 1 document is applied before, exactly as it was
             // when it shipped, because that is the order its authors signed against.
-            java.util.Map<String,String> quirkHeaders=request==null || request.quirks==null ? java.util.Collections.emptyMap()
-                    : request.quirks.headers(target.providerId, target.protocol, targetUrl);
-            final boolean rulesAfterIdentity=chatRulesApplyAfterIdentity(request,isWorkBuddy);
-            if(!rulesAfterIdentity) applyQuirkHeaders(conn,quirkHeaders);
             java.util.Map<String,String> workbuddyHeaders=WorkBuddyPolicy.headers(target.providerId,targetUrl,target.apiKey,target.account,U_SESSION.get(),
                     request==null?(LOGICAL.get()==null?null:LOGICAL.get().id):request.requestId, payload);
             if(isWorkBuddy) {
@@ -21230,17 +21039,10 @@ public class GatewayServer extends NanoHTTPD {
                 } else workbuddyHeaders.putAll(compatibilityIds);
             }
             for(java.util.Map.Entry<String,String> header:workbuddyHeaders.entrySet()) {
-                if(header.getKey().equals("User-Agent") && quirkHeaders.containsKey("User-Agent") && !quirkHeaders.get("User-Agent").startsWith("CLI/2."))continue;
                 conn.setRequestProperty(header.getKey(),header.getValue());
             }
-            // Engine 2 only: the rule wins for the names it names, every name it omits keeps the
-            // value WorkBuddyPolicy just wrote, and credentials, account identity and the dynamic
-            // conversation ids are not in the vocabulary at all.
-            if(rulesAfterIdentity) applyChatRuleHeaders(conn,quirkHeaders);
             if ("raccoon".equals(target.providerId)) {
-                if (quirkHeaders.isEmpty()) {
-                    RaccoonOfficialHeaders.apply(conn);
-                }
+                RaccoonOfficialHeaders.apply(conn);
                 conn.setRequestProperty("X-RACCOON-Call-Kind", "session_turn");
                 String racSession = raccoonSessionId(target, U_SESSION.get(), payload);
                 if (!racSession.isEmpty()) {
