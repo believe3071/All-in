@@ -24391,7 +24391,9 @@ public class GatewayServer extends NanoHTTPD {
             JSONObject all=account.optJSONObject("modelMeta");
             JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
             String displayName=meta==null?"":meta.optString("modelName","");
-            TraeV5.Prepared prepared=TraeV5.prepare(payload,account,target.upstreamModel,displayName,agentType);
+            boolean maxMode=meta!=null && meta.optBoolean("maxMode",false);
+            String modelKey=maxMode && !meta.optString("base","").isEmpty()?meta.optString("base"):target.upstreamModel;
+            TraeV5.Prepared prepared=TraeV5.prepare(payload,account,modelKey,displayName,agentType,maxMode);
             conn=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeAuth.MODEL_HOST+"/api/agent/v5/generate");
             conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
             conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));

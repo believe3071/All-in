@@ -44,6 +44,11 @@ public class TraeV5OfflineTest {
         ok("solo_agent_lite".equals(TraeV5.agentType("qwen4-max")));
         TraeV5.Prepared po = TraeV5.prepare(simple, account, "qwen4-max", "qwen4-max", "solo_agent_remote");
         ok("solo_agent_remote".equals(po.body.getJSONObject("run_context").getJSONObject("agent").getString("agent_type")));
+        // -max variant: config_name is the base model + mode_type 2
+        TraeV5.Prepared pm = TraeV5.prepare(simple, account, "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214__max", "solo_agent_remote", true);
+        JSONObject am = pm.body.getJSONObject("run_context").getJSONObject("agent");
+        ok("deepseek-v4.1-flash-1214".equals(am.getString("config_name")) && am.getInt("mode_type") == 2
+                && "deepseek-v4.1-flash-1214__max".equals(am.getString("model_name")));
         ok(!b1.getJSONObject("turn").getString("session_id").isEmpty());
 
         // system prompt -> raw_rules + tools -> capabilities; multi-turn transcript inlined

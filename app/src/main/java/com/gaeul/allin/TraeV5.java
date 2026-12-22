@@ -206,6 +206,12 @@ public final class TraeV5 {
     /** Same, with the run_context agent_type overridden (the server answers some models on one agent_type only). */
     static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName,
                             String agentTypeOverride) throws Exception {
+        return prepare(payload, account, modelKey, displayName, agentTypeOverride, false);
+    }
+
+    /** Same, plus the -max variant: config_name is the catalog's base model and mode_type is 2. */
+    static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName,
+                            String agentTypeOverride, boolean maxMode) throws Exception {
         JSONArray messages = payload.optJSONArray("messages");
         if (messages == null) messages = new JSONArray();
         StringBuilder sys = new StringBuilder();
@@ -246,6 +252,7 @@ public final class TraeV5 {
         JSONObject agent = new JSONObject().put("agent_type", at)
                 .put("config_name", modelKey)
                 .put("model_name", displayName == null || displayName.isEmpty() ? modelKey : displayName);
+        if (maxMode) agent.put("mode_type", 2);
         String effort = effortOf(payload);
         if (effort != null) {
             agent.put("reasoning_effort", effort).put("reasoning_effort_level", effort);
