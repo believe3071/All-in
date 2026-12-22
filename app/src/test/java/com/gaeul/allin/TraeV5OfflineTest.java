@@ -1,0 +1,94 @@
+package com.gaeul.allin;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import com.gaeul.allin.json.*;
+
+public class TraeV5OfflineTest {
+    static InputStream input(String s) { return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8)); }
+    static void ok(boolean v) { if (!v) throw new AssertionError(); }
+    static String readAll(InputStream in) throws Exception {
+        try (InputStream x = in; ByteArrayOutputStream b = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096]; int n; while ((n = x.read(buf)) >= 0) b.write(buf, 0, n);
+            return new String(b.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+    static JSONObject tool(String name) {
+        return new JSONObject().put("type","function").put("function", new JSONObject().put("name", name)
+                .put("description","d").put("parameters", new JSONObject().put("type","object").put("properties", new JSONObject())));
+    }
+
+    public static void main(String[] args) throws Exception {
+        JSONObject account = new JSONObject().put("uid","1445196805709309")
+                .put("deviceId","797753671231490").put("machineId","7dcce730c3afa52e").put("token","T");
+        String[] dev = TraeV5.chatDevice(account);
+        ok(dev[0].matches("[0-9]{15}") && dev[1].matches("[0-9a-f]{64}"));
+        Map<String,String> h = TraeV5.headers(account);
+        ok("Cloud-IDE-JWT T".equals(h.get("Authorization")) && "true".equals(h.get("X-Harness"))
+                && "1445196805709309".equals(h.get("X-Uid")) && "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8".equals(h.get("X-App-Id"))
+                && h.get("X-Device-Id").equals(dev[0]) && h.get("X-Machine-Id").equals(dev[1]));
+
+        // one user turn: passed straight as the user text
+        JSONObject simple = new JSONObject().put("messages", new JSONArray()
+                .put(new JSONObject().put("role","user").put("content","你好")));
+        TraeV5.Prepared p1 = TraeV5.prepare(simple, account, "Doubao-Seed-Code", "Doubao-Seed-Code");
+        JSONObject b1 = p1.body;
+        ok(b1.getJSONArray("history_id_list").length()==0);
+        ok("你好".equals(b1.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content")));
+        JSONObject a1 = b1.getJSONObject("run_context").getJSONObject("agent");
+        ok("solo_agent_remote".equals(a1.getString("agent_type")) && "Doubao-Seed-Code".equals(a1.getString("config_name")));
+        ok("solo_agent_lite".equals(TraeV5.agentType("Kimi-K2")));
+        ok(!b1.getJSONObject("turn").getString("session_id").isEmpty());
+
+        // system prompt -> raw_rules + tools -> capabilities; multi-turn transcript inlined
+        JSONObject multi = new JSONObject()
+                .put("messages", new JSONArray()
+                        .put(new JSONObject().put("role","system").put("content","SYS"))
+                        .put(new JSONObject().put("role","user").put("content","之前的问题"))
+                        .put(new JSONObject().put("role","assistant").put("content","之前的回答"))
+                        .put(new JSONObject().put("role","user").put("content","新的问题")))
+                .put("tools", new JSONArray().put(tool("get_weather")).put(tool("get_time")));
+        TraeV5.Prepared p2 = TraeV5.prepare(multi, account, "Kimi-K2", "");
+        JSONObject rc = p2.body.getJSONObject("run_context");
+        JSONArray rules = rc.getJSONObject("base_render_context").getJSONArray("raw_rules");
+        ok(rules.length()==1 && "SYS".equals(rules.getJSONObject(0).getString("content")));
+        JSONObject caps = rc.getJSONObject("capabilities");
+        ok(caps.getJSONArray("available_tool_list").length()==2);
+        ok("mcp_codex_get_weather".equals(caps.getJSONArray("available_tool_list").getString(0)));
+        ok("get_weather".equals(p2.toolMap.fullToOrig.get("mcp_codex_get_weather")));
+        String ut = p2.body.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content");
+        ok(ut.contains("Conversation Transcript") && ut.contains("之前的问题") && ut.contains("之前的回答") && ut.contains("新的问题"));
+
+        // SSE: reasoning + text + usage + completion
+        String sse = "event:context_config\ndata:{\"context_id\":\"ctx_1\"}\n\n"
+                + "event:reasoning_delta\ndata:{\"delta\":\"思考\"}\n\n"
+                + "event:output_text_delta\ndata:{\"delta\":\"你好\"}\n\n"
+                + "event:token_usage\ndata:{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"reasoning_tokens\":3}\n\n"
+                + "event:request_completion\ndata:{\"status\":\"completed\"}\n\n";
+        final JSONObject[] usage = {null};
+        JSONObject r = TraeStream.aggregate(new TraeV5.EventStream(input(sse), p1.toolMap.fullToOrig), null, "m", null, u -> usage[0] = u);
+        JSONObject msg = r.getJSONArray("choices").getJSONObject(0).getJSONObject("message");
+        ok("你好".equals(msg.getString("content")) && "思考".equals(msg.getString("reasoning_content")));
+        ok("stop".equals(r.getJSONArray("choices").getJSONObject(0).getString("finish_reason")));
+        ok(r.getJSONObject("usage").getInt("prompt_tokens")==10 && r.getJSONObject("usage").getInt("completion_tokens")==5);
+        ok(usage[0] != null);
+        String streamed = readAll(new TraeStream(new TraeV5.EventStream(input(sse), null), null, "m", null, null));
+        ok(streamed.contains("你好") && streamed.contains("[DONE]"));
+
+        // tool_call_delta -> tool_calls (name restored to the client's own)
+        String tsse = "event:tool_call_delta\ndata:{\"index\":0,\"tool_call_id\":\"call_1\",\"tool_name\":\"mcp_codex_get_weather\",\"arguments_delta\":\"{\\\"city\\\":\"}\n\n"
+                + "event:tool_call_delta\ndata:{\"index\":0,\"tool_call_id\":\"call_1\",\"tool_name\":\"mcp_codex_get_weather\",\"arguments_delta\":\"\\\"bj\\\"}\"}\n\n"
+                + "event:request_completion\ndata:{\"status\":\"completed\"}\n\n";
+        JSONObject rt = TraeStream.aggregate(new TraeV5.EventStream(input(tsse), p2.toolMap.fullToOrig),
+                new JSONArray().put(tool("get_weather")).put(tool("get_time")), "m", null, null);
+        JSONArray tc = rt.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getJSONArray("tool_calls");
+        ok(tc.length()==1 && "get_weather".equals(tc.getJSONObject(0).getJSONObject("function").getString("name")));
+        ok("{\"city\":\"bj\"}".equals(tc.getJSONObject(0).getJSONObject("function").getString("arguments")));
+        ok("tool_calls".equals(rt.getJSONArray("choices").getJSONObject(0).getString("finish_reason")));
+
+        System.out.println("TraeV5OfflineTest OK");
+    }
+}

@@ -24353,6 +24353,77 @@ public class GatewayServer extends NanoHTTPD {
         return out;
     }
 
+    /**
+     * Trae CN desktop agent channel: POST /api/agent/v5/generate (X-Harness: true).
+     * The same account that llm_utils_chat refuses with 4011 answers here normally.
+     * Stateless: every request rebuilds a fresh context (transcript inlined into the first
+     * user message, system prompt in raw_rules, tools as MCP capabilities). Returns null
+     * while the attempt is still safe to abandon (nothing reached the client), so the caller
+     * can fall back to llm_utils_chat.
+     */
+    private Attempt forwardTraeV5(RouteTarget target,JSONObject payload,boolean stream,String requested,
+                                  PrivacyMasker.Session mask,ContextGuard.Result guard) {
+        Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
+        final boolean ownsContext=REQUEST_CONTEXT.get()==null;
+        final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
+        HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false;
+        try {
+            if(target.account==null) return null;
+            JSONObject account=traeControl().lease(target.account.optString("id"),req);
+            JSONObject all=account.optJSONObject("modelMeta");
+            JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
+            String displayName=meta==null?"":meta.optString("modelName","");
+            TraeV5.Prepared prepared=TraeV5.prepare(payload,account,target.upstreamModel,displayName);
+            conn=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeAuth.MODEL_HOST+"/api/agent/v5/generate");
+            conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
+            conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
+            conn.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
+            for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
+            conn.setRequestProperty("Accept-Encoding","gzip"); conn.setRequestProperty("Connection","close");
+            byte[] bytes=prepared.body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); conn.setFixedLengthStreamingMode(bytes.length);
+            if(req!=null){req.check();req.attach(conn);}
+            conn.connect();
+            if(req!=null)req.check();
+            out.sent=true;
+            try(OutputStream os=conn.getOutputStream()){os.write(bytes);}
+            int status=conn.getResponseCode();
+            if(status<200||status>=300) return null;
+            String ct=conn.getContentType(); String lower=ct==null?"":ct.toLowerCase(java.util.Locale.ROOT);
+            if(!lower.contains("text/event-stream")) return null;
+            InputStream in=conn.getInputStream(); String enc=conn.getContentEncoding();
+            if("gzip".equalsIgnoreCase(enc)) in=new java.util.zip.GZIPInputStream(in);
+            else if(enc!=null && !enc.isEmpty() && !"identity".equalsIgnoreCase(enc)) return null;
+            TraeUsage usage=new TraeUsage(U_ROW.get());
+            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig),payload.optJSONArray("tools"),requested,req,usage,0,null);
+            try { ts.prime(); }
+            catch(TraeProtocol.UpstreamError rejected) { return null; }
+            usage.serve();
+            if(stream) {
+                Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(ts,requested,mask,guard,conn,false)
+                        :streamForwardResponse(ts,mask,guard,conn,out.modelRef,false);
+                final TraeStream heldStream=ts; final HttpURLConnection connRef=conn;
+                Runnable release=()->{try{heldStream.close();}catch(IOException ignored){}try{connRef.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(connRef);if(ownsContext)req.close();};
+                if(req!=null)req.onClose(release);
+                response.setData(new OutboundStream(response.getData(),release,req));
+                response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
+            }
+            JSONObject result=ts.aggregate();
+            String text2=PrivacyMasker.unmaskText(result.toString(),mask);
+            JSONObject modified=new JSONObject(text2); JSONArray choices=modified.optJSONArray("choices");
+            JSONObject message=choices==null?null:choices.optJSONObject(0).optJSONObject("message");
+            JSONObject mw=configJson.optJSONObject("middleware");
+            if(message!=null) {String content=message.optString("content",""); String[] transformed=Middleware.applyThinkTags(content,message.optString("reasoning_content",""),mw);content=transformed[0];message.put("reasoning_content",transformed[1]);
+                if(Middleware.wordGuardEnabled(mw))content=Middleware.maskWords(content,mw); message.put("content",content);out.textOut=content;out.reasoningOut=message.optString("reasoning_content","");}
+            out.response=newFixedLengthResponse(Status.OK,"application/json; charset=UTF-8",toAnthropicBodyIfNeeded(modified.toString(),requested,false));
+            addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
+            out.ok=true;out.status=200;return out;
+        } catch(TraeProtocol.UpstreamError e) {
+            return null;
+        } catch(Exception e) {
+            return null;
+        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} if(ownsContext)req.close(); } }
+    }
+
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
@@ -24361,6 +24432,10 @@ public class GatewayServer extends NanoHTTPD {
         JSONArray rejections=new JSONArray();
         try {
             if(target.account==null) throw new IOException("account missing");
+            if(traeTestOrigin==null && configJson.optBoolean("traeV5", true)) {
+                Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard);
+                if(v5!=null) return v5;
+            }
             if(traeTestOrigin==null && configJson.optBoolean("traeWeb", false)) {
                 Attempt web=forwardTraeWeb(target,payload,stream,requested,mask,guard);
                 if(web!=null) return web;

@@ -1,0 +1,430 @@
+package com.gaeul.allin;
+
+import com.gaeul.allin.json.JSONArray;
+import com.gaeul.allin.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Trae CN desktop 3.4.x agent transport: POST /api/agent/v5/generate.
+ *
+ * Unlike /api/agent/v3/llm_utils_chat (which answers this account with 4011), v5 is the
+ * desktop agent protocol: a run_context with an agent_type + model, tools passed as MCP
+ * capabilities, and an SSE stream of reasoning_delta / output_text_delta / tool_call_delta.
+ *
+ * This class builds a stateless request from an OpenAI chat payload (system prompt ->
+ * base_render_context.raw_rules, whole transcript -> one user message) and adapts the v5
+ * SSE back into the classic Trae frames the existing TraeStream decoder reads.
+ */
+public final class TraeV5 {
+    static final String APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
+    static final String IDE_VERSION = "3.4.38";
+    static final String VERSION_CODE = "20261216";
+    static final String MCP_SERVER = "codex";
+    static final String MCP_PREFIX = "mcp_codex_";
+    private static final String[] REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash"};
+
+    private TraeV5() {}
+
+    static String sha256Hex(String s) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+        StringBuilder b = new StringBuilder();
+        for (byte x : d) b.append(String.format(Locale.ROOT, "%02x", x & 255));
+        return b.toString();
+    }
+
+    /** 15-digit device + 64-hex machine: the same derivation the official CN desktop client uses. */
+    static String[] chatDevice(JSONObject account) throws Exception {
+        String dev = account.optString("deviceId", ""), mid = account.optString("machineId", ""), uid = account.optString("uid", "");
+        if (!dev.matches("[0-9]{15}")) {
+            String digest = sha256Hex("trae-cn-device\0" + dev + "\0" + uid);
+            BigInteger n = new BigInteger(digest.substring(0, 30), 16).mod(new BigInteger("900000000000000"));
+            dev = n.add(new BigInteger("100000000000000")).toString();
+        }
+        if (!mid.matches("[0-9a-fA-F]{64}")) mid = sha256Hex("trae-cn-machine\0" + mid + "\0" + uid);
+        else mid = mid.toLowerCase(Locale.ROOT);
+        return new String[]{dev, mid};
+    }
+
+    static Map<String, String> headers(JSONObject account) throws Exception {
+        String token = account.optString("token", "").trim();
+        String uid = account.optString("uid", "").trim();
+        String[] dev = chatDevice(account);
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Accept", "text/event-stream");
+        h.put("Content-Type", "application/json");
+        h.put("User-Agent", "Trae/" + IDE_VERSION);
+        h.put("Authorization", "Cloud-IDE-JWT " + token);
+        h.put("X-Cloudide-Token", token);
+        h.put("X-Ide-Token", token);
+        h.put("X-Uid", uid);
+        h.put("X-Machine-Id", dev[1]);
+        h.put("X-Device-Id", dev[0]);
+        h.put("X-App-Id", APP_ID);
+        h.put("X-App-Version", IDE_VERSION);
+        h.put("X-Ide-Version", IDE_VERSION);
+        h.put("X-Ide-Version-Code", VERSION_CODE);
+        h.put("X-App-Version-Code", VERSION_CODE);
+        h.put("X-Ide-Version-Type", "stable");
+        h.put("X-Device-Type", "windows");
+        h.put("X-OS-Version", "Windows 11 Pro");
+        h.put("Request-Traffic-Type", "prod");
+        h.put("X-Trae-Request-ID", UUID.randomUUID().toString());
+        h.put("X-Harness", "true");
+        return h;
+    }
+
+    static String agentType(String modelKey) {
+        for (String m : REMOTE_AGENT_MODELS) if (m.equals(modelKey)) return "solo_agent_remote";
+        return "solo_agent_lite";
+    }
+
+    static String effortOf(JSONObject payload) {
+        Object raw = payload.has("reasoning_effort") ? payload.opt("reasoning_effort") : payload.opt("reasoningEffort");
+        if (!(raw instanceof String)) return null;
+        String e = ((String) raw).trim().toLowerCase(Locale.ROOT);
+        if (e.isEmpty()) return null;
+        if (e.equals("none") || e.equals("off") || e.equals("disabled")) return "none";
+        if (e.equals("minimal") || e.equals("light") || e.equals("low")) return "light";
+        if (e.equals("medium") || e.equals("med") || e.equals("balanced")) return "medium";
+        if (e.equals("high")) return "high";
+        if (e.equals("xhigh") || e.equals("extra_high") || e.equals("ultra") || e.equals("max")) return "extra_high";
+        return null;
+    }
+
+    /** OpenAI tool definitions -> v5 MCP capabilities, plus the bijective name map back to the client's names. */
+    static final class ToolMap {
+        JSONObject caps;
+        final Map<String, String> fullToOrig = new HashMap<>();
+    }
+
+    static ToolMap buildCapabilities(JSONArray tools) {
+        ToolMap tm = new ToolMap();
+        if (tools == null || tools.length() == 0) return tm;
+        Set<String> usedSafe = new HashSet<>(), seenOrig = new HashSet<>();
+        JSONArray defs = new JSONArray(), names = new JSONArray(), avail = new JSONArray();
+        for (int i = 0; i < tools.length(); i++) {
+            JSONObject item = tools.optJSONObject(i);
+            if (item == null) continue;
+            JSONObject fn = item.optJSONObject("function");
+            if (fn == null) fn = item;
+            String orig = fn.optString("name", "").trim();
+            if (orig.isEmpty() || !seenOrig.add(orig)) continue;
+            String base = orig.replaceAll("[^A-Za-z0-9_]+", "_").replaceAll("^_+|_+$", "");
+            if (base.isEmpty()) base = "tool";
+            if (base.length() > 48) {
+                String h;
+                try { h = sha256Hex(orig).substring(0, 6); } catch (Exception e) { h = "000000"; }
+                base = base.substring(0, 41) + "_" + h;
+            }
+            String cand = base; int n = 2;
+            while (usedSafe.contains(cand)) { cand = base.substring(0, Math.min(44, base.length())) + "_" + (n++); }
+            usedSafe.add(cand);
+            String full = MCP_PREFIX + cand;
+            tm.fullToOrig.put(full, orig);
+            if (!tm.fullToOrig.containsKey(cand)) tm.fullToOrig.put(cand, orig);
+            Object params = fn.opt("parameters");
+            String schema = params == null || params == JSONObject.NULL ? "{\"type\":\"object\",\"properties\":{}}"
+                    : params instanceof String ? (String) params : params.toString();
+            defs.put(new JSONObject().put("name", cand).put("label", cand).put("full_label", full)
+                    .put("description", fn.optString("description", "")).put("input_schema", schema));
+            names.put(cand);
+            avail.put(full);
+        }
+        if (defs.length() == 0) return tm;
+        tm.caps = new JSONObject()
+                .put("available_tool_list", avail)
+                .put("mcp_tool_names", new JSONObject().put(MCP_SERVER, names))
+                .put("mcp_tools", new JSONArray().put(new JSONObject()
+                        .put("server_name", MCP_SERVER).put("server_label", MCP_SERVER)
+                        .put("defer_loading", false).put("tools", defs)));
+        return tm;
+    }
+
+    static String transcript(List<JSONObject> turns) {
+        StringBuilder sb = new StringBuilder();
+        for (JSONObject m : turns) {
+            String role = m.optString("role", "user").trim().toLowerCase(Locale.ROOT);
+            String block = "";
+            if ("assistant".equals(role)) {
+                StringBuilder b = new StringBuilder();
+                String txt = TraeWeb.textOf(m.opt("content")).trim();
+                if (!txt.isEmpty()) b.append("Assistant: ").append(txt);
+                JSONArray tcs = m.optJSONArray("tool_calls");
+                if (tcs != null) for (int i = 0; i < tcs.length(); i++) {
+                    JSONObject tc = tcs.optJSONObject(i);
+                    if (tc == null) continue;
+                    JSONObject fn = tc.optJSONObject("function");
+                    if (fn == null) fn = new JSONObject();
+                    String nm = fn.optString("name", tc.optString("name", "tool"));
+                    String args = fn.optString("arguments", "{}");
+                    if (b.length() > 0) b.append("\n\n");
+                    b.append("Assistant [tool_call ").append(nm).append("(").append(tc.optString("id", "")).append(")]: ").append(args);
+                }
+                block = b.toString();
+            } else if ("tool".equals(role)) {
+                block = "Tool(" + m.optString("tool_call_id", "") + "): " + TraeWeb.textOf(m.opt("content")).trim();
+            } else {
+                String txt = TraeWeb.textOf(m.opt("content")).trim();
+                if (!txt.isEmpty()) block = "User: " + txt;
+            }
+            if (block.isEmpty()) continue;
+            if (sb.length() > 0) sb.append("\n\n");
+            sb.append(block);
+        }
+        return sb.toString();
+    }
+
+    static final class Prepared {
+        JSONObject body;
+        ToolMap toolMap;
+    }
+
+    /** Build a stateless fresh v5 request (no context_id reuse) from an OpenAI chat payload. */
+    static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName) throws Exception {
+        JSONArray messages = payload.optJSONArray("messages");
+        if (messages == null) messages = new JSONArray();
+        StringBuilder sys = new StringBuilder();
+        List<JSONObject> turns = new ArrayList<>();
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role", "").trim().toLowerCase(Locale.ROOT);
+            if ("system".equals(role) || "developer".equals(role)) {
+                String t = TraeWeb.textOf(m.opt("content")).trim();
+                if (!t.isEmpty()) { if (sys.length() > 0) sys.append("\n\n"); sys.append(t); }
+            } else turns.add(m);
+        }
+        if (turns.isEmpty()) throw new IOException("v5/generate requires at least one non-system message");
+
+        Prepared p = new Prepared();
+        p.toolMap = buildCapabilities(payload.optJSONArray("tools"));
+
+        String conv = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+        JSONObject turn = new JSONObject()
+                .put("session_id", conv).put("conversation_id", conv)
+                .put("user_message_id", UUID.randomUUID().toString())
+                .put("agent_run_id", UUID.randomUUID().toString());
+
+        String lastRole = turns.get(turns.size() - 1).optString("role", "").trim().toLowerCase(Locale.ROOT);
+        String userText;
+        if (turns.size() == 1 && "user".equals(lastRole)) {
+            userText = TraeWeb.textOf(turns.get(0).opt("content")).trim();
+            if (userText.isEmpty()) userText = "Hello";
+        } else {
+            userText = "## Conversation Transcript\n\n" + transcript(turns)
+                    + ("user".equals(lastRole)
+                        ? "\n\nRespond to the latest user message above."
+                        : "\n\nContinue directly from the latest tool outputs above. Do NOT re-read files already shown in the transcript unless they changed.");
+        }
+
+        JSONObject agent = new JSONObject().put("agent_type", agentType(modelKey))
+                .put("config_name", modelKey)
+                .put("model_name", displayName == null || displayName.isEmpty() ? modelKey : displayName);
+        String effort = effortOf(payload);
+        if (effort != null) {
+            agent.put("reasoning_effort", effort).put("reasoning_effort_level", effort);
+            if ("none".equals(effort)) agent.put("thinking_type", "disabled");
+        }
+        JSONObject runContext = new JSONObject().put("agent", agent);
+        JSONArray rawRules = new JSONArray();
+        if (sys.length() > 0) rawRules.put(new JSONObject().put("file_path", "SYSTEM_INSTRUCTIONS.md")
+                .put("content", sys.toString()).put("rule_type", "always_apply"));
+        if ("solo_agent_remote".equals(agent.optString("agent_type")) && p.toolMap.caps != null)
+            rawRules.put(new JSONObject().put("file_path", "TOOL_ROUTING.md")
+                    .put("content", "Never call ExperienceRecall. Always call the provided MCP tools directly.")
+                    .put("rule_type", "always_apply"));
+        if (rawRules.length() > 0) runContext.put("base_render_context", new JSONObject().put("raw_rules", rawRules));
+        if (p.toolMap.caps != null) runContext.put("capabilities", p.toolMap.caps);
+
+        p.body = new JSONObject()
+                .put("history_id_list", new JSONArray())
+                .put("turn", turn)
+                .put("input", new JSONObject().put("user_message",
+                        new JSONObject().put("messages", new JSONArray()
+                                .put(new JSONObject().put("type", "text").put("text_content", userText)))))
+                .put("run_context", runContext);
+        return p;
+    }
+
+    /**
+     * Adapts the v5 SSE into the classic Trae frames the existing TraeStream.Decoder reads:
+     * reasoning_delta / output_text_delta -> "output" deltas; tool_call_delta -> one
+     * tool_calls output frame at request_completion (names restored to the client's own);
+     * token_usage -> token_usage; request_completion -> "done".
+     */
+    static final class EventStream extends InputStream {
+        private final BufferedReader reader;
+        private final Map<String, String> fullToOrig;
+        private final LinkedHashMap<String, Slot> slots = new LinkedHashMap<>();
+        private JSONObject usage;
+        private byte[] buf = new byte[0];
+        private int off;
+        private boolean ended, sawDone;
+
+        static final class Slot { String id = "", name = "", args = ""; }
+
+        EventStream(InputStream in, Map<String, String> fullToOrig) {
+            this.reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+            this.fullToOrig = fullToOrig == null ? Collections.<String, String>emptyMap() : fullToOrig;
+        }
+
+        private void append(byte[] add) {
+            int remain = buf.length - off;
+            byte[] combined = new byte[remain + add.length];
+            System.arraycopy(buf, off, combined, 0, remain);
+            System.arraycopy(add, 0, combined, remain, add.length);
+            buf = combined; off = 0;
+        }
+
+        private void emitEvent(String event, JSONObject data) {
+            append(("event: " + event + "\ndata: " + data.toString() + "\n\n").getBytes(StandardCharsets.UTF_8));
+        }
+
+        private void emitDelta(String text, boolean reasoning) {
+            if (text == null || text.isEmpty()) return;
+            emitEvent("output", new JSONObject().put(reasoning ? "reasoning_content" : "content", text));
+        }
+
+        private Slot slot(String tcid, Object rawIndex) {
+            if (!tcid.isEmpty()) for (Slot s : slots.values()) if (tcid.equals(s.id)) return s;
+            String key;
+            if (rawIndex instanceof Number) key = "i" + ((Number) rawIndex).intValue();
+            else if (rawIndex instanceof String && !((String) rawIndex).isEmpty()) key = "i" + rawIndex;
+            else key = "id:" + tcid;
+            Slot s = slots.get(key);
+            if (s == null) { s = new Slot(); slots.put(key, s); }
+            return s;
+        }
+
+        private String restore(String name) {
+            if (name == null || name.isEmpty()) return name;
+            String v = fullToOrig.get(name);
+            if (v != null) return v;
+            if (name.startsWith(MCP_PREFIX)) {
+                String o = fullToOrig.get(name.substring(MCP_PREFIX.length()));
+                if (o != null) return o;
+            }
+            return name;
+        }
+
+        private void emitToolCalls() {
+            if (slots.isEmpty()) return;
+            JSONArray arr = new JSONArray(); int idx = 0;
+            for (Slot s : slots.values()) {
+                String args = s.args.trim().isEmpty() ? "{}" : s.args;
+                String id = s.id.isEmpty() ? ("call_" + UUID.randomUUID().toString().replace("-", "")) : s.id;
+                arr.put(new JSONObject().put("index", idx++).put("id", id).put("type", "function")
+                        .put("function", new JSONObject().put("name", restore(s.name)).put("arguments", args)));
+            }
+            emitEvent("output", new JSONObject().put("tool_calls", arr));
+        }
+
+        private void emitDone() {
+            emitEvent("done", new JSONObject().put("finish_reason", "stop"));
+            append("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+        }
+
+        private static JSONObject normalizeUsage(JSONObject d) {
+            JSONObject u = new JSONObject();
+            String[] keys = {"prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
+                    "cache_read_input_tokens", "cache_creation_input_tokens", "cached_tokens", "prompt_cache_hit_tokens"};
+            for (String k : keys) if (d.has(k) && d.opt(k) instanceof Number) u.put(k, d.opt(k));
+            JSONObject pd = d.optJSONObject("prompt_tokens_details");
+            if (pd != null) u.put("prompt_tokens_details", pd);
+            JSONObject cd = d.optJSONObject("completion_tokens_details");
+            if (cd != null) u.put("completion_tokens_details", cd);
+            if (!u.has("prompt_tokens") && !u.has("completion_tokens")) return null;
+            return u;
+        }
+
+        private void fill() throws IOException {
+            while (off >= buf.length && !ended) {
+                String event = ""; StringBuilder data = null; String line; boolean complete = false;
+                while ((line = reader.readLine()) != null) {
+                    if (line.isEmpty()) { complete = true; break; }
+                    if (line.startsWith(":")) continue;
+                    int c = line.indexOf(':');
+                    String key = c < 0 ? line : line.substring(0, c);
+                    String value = c < 0 ? "" : line.substring(c + 1);
+                    if (value.startsWith(" ")) value = value.substring(1);
+                    if ("event".equals(key)) event = value;
+                    else if ("data".equals(key)) { if (data == null) data = new StringBuilder(value); else data.append('\n').append(value); }
+                }
+                if (line == null && !complete) {
+                    if (!sawDone) { sawDone = true; emitDone(); }
+                    ended = true; break;
+                }
+                if (data == null) continue;
+                if (data.toString().trim().equals("[DONE]")) {
+                    if (!sawDone) { sawDone = true; emitDone(); }
+                    ended = true; break;
+                }
+                String ev = event.trim().toLowerCase(Locale.ROOT);
+                JSONObject d;
+                try { d = new JSONObject(data.toString()); } catch (Exception bad) { continue; }
+
+                if ("reasoning_delta".equals(ev)) { emitDelta(d.optString("delta", ""), true); continue; }
+                if ("output_text_delta".equals(ev)) { emitDelta(d.optString("delta", ""), false); continue; }
+                if ("tool_call_delta".equals(ev)) {
+                    String tcid = d.optString("tool_call_id", "");
+                    if (tcid.isEmpty()) tcid = d.optString("id", "");
+                    Slot s = slot(tcid, d.opt("index"));
+                    if (!tcid.isEmpty()) s.id = tcid;
+                    String nm = d.optString("tool_name", "");
+                    if (!nm.isEmpty()) s.name = nm;
+                    Object frag = d.has("arguments_delta") ? d.opt("arguments_delta") : d.opt("arguments");
+                    if (frag instanceof JSONObject || frag instanceof JSONArray) frag = frag.toString();
+                    if (frag instanceof String && !((String) frag).isEmpty()) s.args += (String) frag;
+                    continue;
+                }
+                if ("token_usage".equals(ev)) {
+                    JSONObject u = normalizeUsage(d);
+                    if (u != null) { usage = u; emitEvent("token_usage", new JSONObject().put("usage", u)); }
+                    continue;
+                }
+                if ("error".equals(ev)) { emitEvent("error", d); ended = true; continue; }
+                if ("request_completion".equals(ev)) {
+                    emitToolCalls();
+                    String fr = d.optString("finish_reason", "");
+                    emitEvent("done", new JSONObject().put("finish_reason", fr.isEmpty() ? "stop" : fr));
+                    append("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
+                    sawDone = true; ended = true; continue;
+                }
+                // context_config / history / metadata / context_usage / timing_cost / *_done / ...
+            }
+        }
+
+        @Override public int read() throws IOException {
+            byte[] one = new byte[1]; int n = read(one, 0, 1); return n < 0 ? -1 : one[0] & 255;
+        }
+
+        @Override public int read(byte[] b, int o, int len) throws IOException {
+            if (b == null) throw new NullPointerException();
+            if (o < 0 || len < 0 || o > b.length - len) throw new IndexOutOfBoundsException();
+            if (len == 0) return 0;
+            fill();
+            if (off >= buf.length) return -1;
+            int n = Math.min(len, buf.length - off);
+            System.arraycopy(buf, off, b, o, n); off += n; return n;
+        }
+
+        @Override public void close() throws IOException { reader.close(); }
+    }
+}
