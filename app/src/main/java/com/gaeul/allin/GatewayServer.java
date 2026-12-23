@@ -24182,6 +24182,7 @@ public class GatewayServer extends NanoHTTPD {
         }
         HttpURLConnection conn; OutboundLimiter.Ticket ticket; TraeStream stream; TraeUsage usage;
         int status, upstreamHttp; String code, body, plan; boolean retry; TraeProtocol.UpstreamError error;
+        boolean queueTimeout;
     }
     private void traeRelease(TraeCall call,RequestContext req,boolean closeStream) {
         if(call==null) return;
@@ -24269,9 +24270,16 @@ public class GatewayServer extends NanoHTTPD {
             call.usage=new TraeUsage(row);
             call.stream=new TraeStream(input,payload.optJSONArray("tools"),requested,req,call.usage,body.optInt("max_tokens",0),structured);
             if(settlement!=null)call.stream.settleWith(settlement);
+            // 排队超时：排队是流内事件（queue_begin/request_wait_in_queue）。有的上游只发 queue_begin
+            // 不发 position 就静默，prime() 会阻塞在 read() 里。给流一个队期限，next() 用 ready() 轮询到点抛
+            // QueueTimeout —— 这样不依赖 position 通知也能在 20 秒内换号。
+            long queueBudgetMs = traeQueueWaitMs();
+            if (queueBudgetMs > 0 && req != null) queueBudgetMs = Math.min(queueBudgetMs, Math.max(0L, req.remainingMillis() - 1000));
+            call.stream.queueBudget(queueBudgetMs);
             // Inspect the first semantic event before committing HTTP 200.
             try { call.stream.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { call.error=rejected; call.retry=traeWrongFunction(rejected.code) && traeMayTryNext(req); }
+            catch(TraeStream.QueueTimeout expired) { call.queueTimeout=true; }
             return call;
         } catch(Exception e) { traeRelease(call,req,true); throw e; }
         catch(Error e) { traeRelease(call,req,true); throw e; }
@@ -24697,11 +24705,12 @@ public class GatewayServer extends NanoHTTPD {
                 // 排队期间还没给客户端发过任何正文，正好在交付前判断；超时就按优先度换下一个账号。
                 long queueBudget = traeQueueWaitMs();
                 if (queueBudget > 0 && req != null) queueBudget = Math.min(queueBudget, Math.max(0L, req.remainingMillis() - 1000));
-                if (queueBudget > 0 && call.stream.queueWaiting() && !call.stream.awaitQueueStart(queueBudget)) {
+                boolean queueExpired = call.queueTimeout || (queueBudget > 0 && call.stream.queueWaiting() && !call.stream.awaitQueueStart(queueBudget));
+                if (queueExpired) {
                     recordRowFailureMeta(U_ROW.get(), "read_response_body", "queue_timeout", "queue_timeout");
                     traeRelease(call, req, true); call = null;
                     out.status = 429; out.switchAccount = true; out.retryAfter = "1";
-                    out.body = "Trae 排队超过 " + (queueBudget / 1000) + " 秒，按优先度换下一个账号";
+                    out.body = "Trae 排队超过 " + ((queueBudget > 0 ? queueBudget : traeQueueWaitMs()) / 1000) + " 秒，按优先度换下一个账号";
                     out.response = traeErrorResponse(out, rejections);
                     out.response.addHeader("Retry-After", out.retryAfter);
                     return out;
