@@ -24455,7 +24455,7 @@ public class GatewayServer extends NanoHTTPD {
      * can fall back to llm_utils_chat.
      */
     private Attempt forwardTraeV5(RouteTarget target,JSONObject payload,boolean stream,String requested,
-                                  PrivacyMasker.Session mask,ContextGuard.Result guard) {
+                                  PrivacyMasker.Session mask,ContextGuard.Result guard,long v5Budget) {
         if(target.account==null) return null;
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
         final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
@@ -24465,9 +24465,9 @@ public class GatewayServer extends NanoHTTPD {
         java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
         types.add(TraeV5.agentType(target.upstreamModel));
         types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
-        // v5 的流里没有排队事件：按“首次出字”给同一份排队预算（四个 agent_type 共用），
-        // 到点还没出字就放弃 v5，回到 v3 的 queue_timeout 结果按优先度换下一个账号。
-        long v5Budget=traeQueueWaitMs();
+        // 只有 v3 排队超时才给首次出字预算（四个 agent_type 共用）：到点还没出字就放弃 v5，
+        // 回到 v3 的 queue_timeout 结果按优先度换下一个账号。4011 等其它失败不设预算——
+        // 那时 v5 兜底是唯一能成的路（常 >20s），限时会把它砍掉、全池 4011 全冷却（r33 回归）。
         long v5Deadline=v5Budget>0?System.currentTimeMillis()+v5Budget:0L;
         for(String type:types) {
             long v5Left=v5Deadline>0?v5Deadline-System.currentTimeMillis():0L;
@@ -24589,7 +24589,8 @@ public class GatewayServer extends NanoHTTPD {
         if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
         Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
         if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
-        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard);
+        // 只有 v3 排队超时才给 v5 设首次出字预算；4011 后的 v5 兜底不能限时（过去常要 20s 以上）。
+        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,v3.queueTimeout?traeQueueWaitMs():0L);
         if(v5!=null) return v5;
         return v3;
     }
@@ -24720,7 +24721,7 @@ public class GatewayServer extends NanoHTTPD {
                 if (queueExpired) {
                     recordRowFailureMeta(U_ROW.get(), "read_response_body", "queue_timeout", "queue_timeout");
                     traeRelease(call, req, true); call = null;
-                    out.status = 429; out.switchAccount = true; out.retryAfter = "1";
+                    out.status = 429; out.switchAccount = true; out.retryAfter = "1"; out.queueTimeout = true;
                     out.body = "Trae 排队超过 " + ((queueBudget > 0 ? queueBudget : traeQueueWaitMs()) / 1000) + " 秒，按优先度换下一个账号";
                     out.response = traeErrorResponse(out, rejections);
                     out.response.addHeader("Retry-After", out.retryAfter);
@@ -25290,6 +25291,8 @@ public class GatewayServer extends NanoHTTPD {
         boolean sent;
         /** 排队超时或 4011 限流：本次请求按优先度换下一个账号，不是终态失败。 */
         boolean switchAccount;
+        /** 这次失败是 v3 排队超时（只有它值得给 v5 兜底设首次出字预算）。 */
+        boolean queueTimeout;
         /** 异常发生在 conn.getOutputStream() 建连/TLS 握手完成之前（尚未写出任何请求字节）。 */
         boolean preSendTransport;
         /** 异常链明确命中本机代理不可达或中间 TLS 记录损坏（bad record MAC / EPROTO / proxyconnect / socks connect）。 */
