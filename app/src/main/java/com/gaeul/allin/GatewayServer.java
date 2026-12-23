@@ -24018,9 +24018,9 @@ public class GatewayServer extends NanoHTTPD {
         if(traeSettlements==null)traeSettlements=new TraeSettlement();
         return traeSettlements;
     }
-    /** 排队最长等多少秒就按优先度换号；<=0 关闭（config: traeQueueWaitSeconds，默认 20）。 */
+    /** 排队最长等多少秒就按优先度换号；<=0 关闭。默认 0（关闭）：排队不换号，只把队列位置显示给客户端。 */
     private long traeQueueWaitMs() {
-        int seconds = configJson.optInt("traeQueueWaitSeconds", 20);
+        int seconds = configJson.optInt("traeQueueWaitSeconds", 0);
         return seconds <= 0 ? 0 : seconds * 1000L;
     }
     // Derive opaque, installation-scoped identifiers without persisting conversation text.
