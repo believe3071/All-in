@@ -24457,6 +24457,7 @@ public class GatewayServer extends NanoHTTPD {
     private Attempt forwardTraeV5(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                   PrivacyMasker.Session mask,ContextGuard.Result guard,long v5Budget) {
         if(target.account==null) return null;
+        { UsageLedger.Row cr=U_ROW.get(); if(cr!=null) cr.channel="v5"; }
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
         final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
         // The server binds some models to one agent_type: a 1005/5900000 answer on one type may be
@@ -24597,6 +24598,7 @@ public class GatewayServer extends NanoHTTPD {
     private Attempt forwardTraeV3(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
+        { UsageLedger.Row cr=U_ROW.get(); if(cr!=null) cr.channel="v3"; }
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
         final RequestContext req=ownsContext?new RequestContext("trae-probe",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get(); TraeCall call=null; boolean handoff=false;
         JSONArray rejections=new JSONArray();
