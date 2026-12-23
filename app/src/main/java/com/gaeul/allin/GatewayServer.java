@@ -24581,21 +24581,17 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     /**
-     * Trae CN 的入口顺序：先走带官方 User-Agent 的 llm_utils_chat（v3），失败再回落 /api/agent/v5/generate。
-     * v3 补上官方 UA 之后不再 4011，所以它排第一；v5 保留为后备。
+     * Trae CN 的入口顺序：v5 优先 —— /api/agent/v5/generate 正常，v3 的 llm_utils_chat 全账号 4011。
+     * v5 返回 null（失败/不支持）时再回落老路 v3。
+     * 注意：v5 的输入流是 TraeV5.EventStream（没重写 ready()，恒 false），
+     * 所以 v5 的 firstByte 预算必须传 0L（不做 reader.ready() 轮询），否则每次都会空等到超时。
      */
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
-        Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
-        if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
-        // 排队超时直接按优先度换下一个账号：再去 v5 只会再排一份队（v5 也同样排队、白等 20 秒）。
-        // 每次 queue_timeout 已经花掉 20 秒（traeQueueWaitSeconds），v5 再来 20 秒，
-        // attemptBudget 60 秒只够换一次号就耗尽 → 用户看到“只换了一次账号就卡住”。
-        if (v3.queueTimeout) return v3;
         Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,0L);
         if(v5!=null) return v5;
-        return v3;
+        return forwardTraeV3(target,payload,stream,requested,mask,guard);
     }
 
     private Attempt forwardTraeV3(RouteTarget target,JSONObject payload,boolean stream,String requested,
