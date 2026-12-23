@@ -347,6 +347,24 @@ public class TraeProtocolOfflineTest {
     check("bash".equals(fn.getString("name"))&&"{}".equals(fn.getString("arguments")),"native empty args and case normalization: "+fn);
   }
 
+  // A native tool call whose name the request never declared no longer kills the stream: it is
+  // passed through under its own name (the client may answer it) and the name is still logged.
+  {
+    java.util.List<String> logs=new ArrayList<>();
+    java.util.function.Consumer<String> prev=GatewayServer.diagnosticLogHook;
+    GatewayServer.diagnosticLogHook=logs::add;
+    try{
+      TraeProtocol.Decoder unknownNative=new TraeProtocol.Decoder(xmlTools,"m");
+      unknownNative.accept("output","{\"tool_calls\":[{\"id\":\"call_unknown\",\"function\":{\"name\":\"no_such_tool\",\"arguments\":\"{}\"}}]}");
+      List<JSONObject> fin=unknownNative.accept("done","{}");
+      JSONObject fn=fin.get(0).getJSONArray("choices").getJSONObject(0).getJSONObject("delta").getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function");
+      check("no_such_tool".equals(fn.getString("name"))&&"{}".equals(fn.getString("arguments")),"unknown native tool name passes through: "+fn);
+      boolean loggedSeen=false;
+      for(String line:logs) if(line.contains("unknown tool name: no_such_tool")) loggedSeen=true;
+      check(loggedSeen,"unknown tool name is logged: "+logs);
+    } finally { GatewayServer.diagnosticLogHook=prev; }
+  }
+
   // Standard OpenAI Agent request fields accepted cleanly without 400.
   {
     JSONObject compat=new JSONObject("{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true,\"continuous_usage_stats\":false},\"messages\":[{\"role\":\"user\",\"name\":\"eta_user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":null,\"refusal\":null,\"annotations\":[],\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"name\":\"run\",\"content\":\"done\"}]}").put("tools",tools);

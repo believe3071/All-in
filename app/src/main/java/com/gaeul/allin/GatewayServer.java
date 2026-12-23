@@ -15959,6 +15959,17 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    /** A Trae decoder detail raised without failing the stream: a native tool call name the request
+     *  never declared is now passed through unchanged (the client can answer it), but the name is
+     *  still logged so the odd name stays visible. The thread-local row supplies the requestId. */
+    static void diagnosticProtocolDetail(String detail) {
+        UsageLedger.Row row = U_ROW.get();
+        String reqId = row == null || row.requestId == null ? "" : row.requestId;
+        String clean = detail == null ? "" : detail.replaceAll("[^A-Za-z0-9 _.:/-]", "?");
+        if (clean.length() > 200) clean = clean.substring(0, 200);
+        emitDiagnosticLog(true, "trae_stream_protocol_detail reqId=" + reqId + " detail=" + clean);
+    }
+
     private static final ThreadLocal<java.util.List<String>> ACTIVE_SECRETS = new ThreadLocal<>();
 
     private static void addSecretValue(java.util.List<String> targetList, String secret) {
