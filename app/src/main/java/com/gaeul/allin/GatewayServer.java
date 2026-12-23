@@ -24276,9 +24276,8 @@ public class GatewayServer extends NanoHTTPD {
             long queueBudgetMs = traeQueueWaitMs();
             if (queueBudgetMs > 0 && req != null) queueBudgetMs = Math.min(queueBudgetMs, Math.max(0L, req.remainingMillis() - 1000));
             call.stream.queueBudget(queueBudgetMs);
-            // 也按“首字”计同一条期限：有的排队连 queue 事件都不发（连 queue_begin 都没有），
-            // 只能以“20 秒内没有第一个字节”当排队超时（r35 那次 208 秒成功、首字 197 秒就是这种）。
-            call.stream.firstByteBudget(queueBudgetMs);
+            // 不能把「20 秒无首字」当排队：正常慢模型（首字 197 秒那种）也会被误判 → 换光三个号 → 全挂。
+            // 只认 queue 事件的 queueBudget 期限（r33 行为）。
             // Inspect the first semantic event before committing HTTP 200.
             try { call.stream.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { call.error=rejected; call.retry=traeWrongFunction(rejected.code) && traeMayTryNext(req); }
