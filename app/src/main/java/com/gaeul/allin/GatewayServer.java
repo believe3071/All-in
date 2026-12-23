@@ -24331,7 +24331,12 @@ public class GatewayServer extends NanoHTTPD {
     private void markTraeCreditLimit(Attempt out,String id,boolean refused) {
         long now=System.currentTimeMillis();
         long end=traeCredits().until(id,now,refused);
-        if(end==0) return;
+        if(end==0) {
+            // 上游明确回了 4008（额度用完）：就算没有余额读数作证（不设 resets_at），
+            // 本次也要按优先度换下一个账号，否则会一直怼同一个空号。
+            if(refused) out.switchAccount=true;
+            return;
+        }
         out.status=429;
         out.traeCreditReset=end;
         out.retryAfter=Long.toString((end-now+999)/1000);
