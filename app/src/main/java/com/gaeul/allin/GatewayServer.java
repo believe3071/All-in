@@ -24162,7 +24162,18 @@ public class GatewayServer extends NanoHTTPD {
             boolean ideClient=Boolean.TRUE.equals(meta.opt(TraeModels.IDE_CLIENT)) && TraeAuth.supportsIdeCatalog(account);
             for(Map.Entry<String,String> h:TraeAuth.headers(account,ideClient).entrySet()) call.conn.setRequestProperty(h.getKey(),h.getValue());
             call.conn.setRequestProperty("Accept","text/event-stream");call.conn.setRequestProperty("Accept-Encoding","gzip");call.conn.setRequestProperty("Connection","close");
-            byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); call.conn.setFixedLengthStreamingMode(bytes.length);
+            byte[] bytes;
+            // The official desktop client encrypts this body (AES-256-GCM, x-request-pin/x-requested-at);
+            // plaintext on the helper endpoint is what upstream flags with 4011. Loopback fixtures stay plain.
+            if(traeTestOrigin==null && !TraeAuth.hasFixtureBase() && configJson.optBoolean("traeBodyEncrypt", true)) {
+                TraeBodyCrypto.Encrypted sealed=TraeBodyCrypto.encrypt(body.toString(), System.currentTimeMillis()/1000L);
+                call.conn.setRequestProperty("x-request-pin", sealed.requestPin);
+                call.conn.setRequestProperty("x-requested-at", sealed.requestedAt);
+                bytes=sealed.bodyBase64.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            } else {
+                bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            call.conn.setFixedLengthStreamingMode(bytes.length);
             if(req!=null){req.check();req.attach(call.conn);}
             // Open TCP/TLS before marking the request sent so connect/TLS failures stay clearly unsent.
             call.conn.connect();
