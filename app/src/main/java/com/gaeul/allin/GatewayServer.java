@@ -5482,7 +5482,16 @@ public class GatewayServer extends NanoHTTPD {
     }
     private static AccountRoutingPolicy.Seat routingSeat(String provider,JSONObject a) {
         String id=a.optString("id","");if(id.isEmpty())id=routingHash(storedAccess(a));
-        return new AccountRoutingPolicy.Seat(provider+"/account/"+id,routingSeatFingerprint(provider,a));
+        return new AccountRoutingPolicy.Seat(provider+"/account/"+id,routingSeatFingerprint(provider,a),accountPriority(a));
+    }
+    /** Per-account routing priority: 1 is highest, 2 next, ...; unset is lowest. */
+    private static int accountPriority(JSONObject a) {
+        if(a==null)return Integer.MAX_VALUE;
+        Object raw=a.opt("priority");
+        if(!(raw instanceof Number))return Integer.MAX_VALUE;
+        double n=((Number)raw).doubleValue();
+        if(!Double.isFinite(n)||n!=Math.rint(n)||n<1||n>999)return Integer.MAX_VALUE;
+        return (int)n;
     }
     private static String routingReferenceModel(JSONObject provider) {
         if(provider==null)return "";
@@ -11970,6 +11979,44 @@ public class GatewayServer extends NanoHTTPD {
                     if(label.isEmpty())selected.remove("label");else selected.put("label",label);
                     try {persistConfigStrict(staged);}catch(IOException failure){return errorResponse(500,"备注未保存，原账号保持不变");}
                     return jsonResponse(new JSONObject().put("ok",true).put("providerId",parts[3]).put("id",id).put("label",label).put("stateToken",providerStateToken(getProviderById(parts[3]))));
+                }
+            }
+
+            // Per-account routing priority (1 = highest). Clearing restores the lowest priority.
+            if (uri.startsWith("/api/auth/") && uri.endsWith("/priority") && "POST".equalsIgnoreCase(method)) {
+                String[] parts=uri.split("/");
+                if(parts.length!=5) return errorResponse(404,"Unknown account operation");
+                JSONObject req=new JSONObject(rawBody);
+                Object idRaw=req.opt("id"), prioRaw=req.opt("priority");
+                if(!(idRaw instanceof String) || !req.has("expectedStateToken") || !validExpectedStateToken(req))
+                    return errorResponse(400,"账号或优先级格式无效，请刷新后重试");
+                int priority=Integer.MAX_VALUE;
+                if(prioRaw!=null && prioRaw!=JSONObject.NULL) {
+                    if(!(prioRaw instanceof Number)) return errorResponse(400,"优先级需为 1–999 的整数");
+                    double n=((Number)prioRaw).doubleValue();
+                    if(!Double.isFinite(n)||n!=Math.rint(n)||n<1||n>999) return errorResponse(400,"优先级需为 1–999 的整数");
+                    priority=(int)n;
+                }
+                String id=((String)idRaw).trim();
+                if(id.isEmpty()) return errorResponse(400,"账号标识无效");
+                synchronized(this) {
+                    JSONObject current=getProviderById(parts[3]);
+                    if(current==null) return errorResponse(404,"供应商不存在");
+                    if(!providerStateMatches(req,current)) return errorResponse(409,"账号状态已变化，请刷新后重试");
+                    JSONObject staged=new JSONObject(configJson.toString());
+                    JSONObject target=findProviderById(staged.optJSONArray("providers"),parts[3]);
+                    JSONArray accounts=target.optJSONArray("accounts");JSONObject selected=null;
+                    for(int i=0;accounts!=null && i<accounts.length();i++) {
+                        JSONObject account=accounts.optJSONObject(i);
+                        if(account!=null && id.equals(account.optString("id"))) {if(selected!=null)return errorResponse(409,"账号标识冲突");selected=account;}
+                    }
+                    if(selected==null) return errorResponse(404,"该账号已不在池中");
+                    if(priority==Integer.MAX_VALUE)selected.remove("priority");else selected.put("priority",priority);
+                    try {persistConfigStrict(staged);}catch(IOException failure){return errorResponse(500,"优先级未保存，原账号保持不变");}
+                    advanceProviderStateRevision(parts[3]);
+                    return jsonResponse(new JSONObject().put("ok",true).put("providerId",parts[3]).put("id",id)
+                            .put("priority",priority==Integer.MAX_VALUE?JSONObject.NULL:Integer.valueOf(priority))
+                            .put("stateToken",providerStateToken(getProviderById(parts[3]))));
                 }
             }
 
