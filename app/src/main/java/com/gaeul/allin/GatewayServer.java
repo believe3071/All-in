@@ -24569,7 +24569,7 @@ public class GatewayServer extends NanoHTTPD {
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
         Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
-        if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown || v3.switchAccount) return v3;
+        if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
         Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard);
         if(v5!=null) return v5;
         return v3;
