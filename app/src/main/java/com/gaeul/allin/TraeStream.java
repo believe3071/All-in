@@ -23,9 +23,11 @@ public final class TraeStream extends InputStream {
 
     void settleWith(java.util.function.Function<JSONObject,JSONObject> settlement) {this.settlement=settlement;}
     private int held = -1;
-    private long queueBudgetMs, queueDeadline;
+    private long queueBudgetMs, queueDeadline, firstByteDeadline;
     /** A Trae queue event starts this budget: 0 disables the queue deadline. */
     public void queueBudget(long ms) { queueBudgetMs = ms; }
+    /** v5 streams carry no queue events: abort when no byte arrives within ms (0 = no limit). */
+    public void firstByteBudget(long ms) { if (ms > 0) firstByteDeadline = System.currentTimeMillis() + ms; }
     /** Upstream kept this turn queued past the budget: the caller may re-route to another account. */
     public static final class QueueTimeout extends IOException {
         public QueueTimeout() { super("Trae queue budget expired"); }
@@ -85,7 +87,15 @@ public final class TraeStream extends InputStream {
     }
     private void check() throws IOException { if (request != null) request.check(); }
     private int next() throws IOException {
-        if (queueDeadline > 0 && decoder.queueWaiting) {
+        if (firstByteDeadline > 0) {
+            // v5 的 EventStream 不发 queue 事件：首次出字前都按排队算，到点就抛 QueueTimeout。
+            while (!reader.ready()) {
+                long left = firstByteDeadline - System.currentTimeMillis();
+                if (left <= 0) throw new QueueTimeout();
+                try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException(ie); }
+            }
+            firstByteDeadline = 0;
+        } else if (queueDeadline > 0 && decoder.queueWaiting) {
             // 排队期间上游可能只发 queue_begin（不发 position），或者长时间静默。不能阻塞在 read() 上：
             // 到点就抛 QueueTimeout，让上层按优先度换号。
             while (!reader.ready()) {

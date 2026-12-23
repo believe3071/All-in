@@ -24461,8 +24461,14 @@ public class GatewayServer extends NanoHTTPD {
         java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
         types.add(TraeV5.agentType(target.upstreamModel));
         types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
+        // v5 的流里没有排队事件：按“首次出字”给同一份排队预算（四个 agent_type 共用），
+        // 到点还没出字就放弃 v5，回到 v3 的 queue_timeout 结果按优先度换下一个账号。
+        long v5Budget=traeQueueWaitMs();
+        long v5Deadline=v5Budget>0?System.currentTimeMillis()+v5Budget:0L;
         for(String type:types) {
-            Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext);
+            long v5Left=v5Deadline>0?v5Deadline-System.currentTimeMillis():0L;
+            if(v5Deadline>0 && v5Left<=0) break;
+            Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext,v5Left);
             if(a!=null) return a;
         }
         if(ownsContext) req.close();
@@ -24481,7 +24487,7 @@ public class GatewayServer extends NanoHTTPD {
 
     private Attempt forwardTraeV5Once(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                       PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
-                                      String agentType,boolean ownsContext) {
+                                      String agentType,boolean ownsContext,long firstByteBudgetMs) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false;
         java.util.List<HttpURLConnection> contConns=new java.util.ArrayList<>();
@@ -24540,6 +24546,7 @@ public class GatewayServer extends NanoHTTPD {
             };
             TraeUsage usage=new TraeUsage(U_ROW.get());
             ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools),payload.optJSONArray("tools"),requested,req,usage,0,null);
+            ts.firstByteBudget(firstByteBudgetMs);
             try { ts.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { return null; }
             usage.serve();
