@@ -24589,8 +24589,11 @@ public class GatewayServer extends NanoHTTPD {
         if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
         Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
         if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
-        // 只有 v3 排队超时才给 v5 设首次出字预算；4011 后的 v5 兜底不能限时（过去常要 20s 以上）。
-        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,v3.queueTimeout?traeQueueWaitMs():0L);
+        // 排队超时直接按优先度换下一个账号：再去 v5 只会再排一份队（v5 也同样排队、白等 20 秒）。
+        // 每次 queue_timeout 已经花掉 20 秒（traeQueueWaitSeconds），v5 再来 20 秒，
+        // attemptBudget 60 秒只够换一次号就耗尽 → 用户看到“只换了一次账号就卡住”。
+        if (v3.queueTimeout) return v3;
+        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,0L);
         if(v5!=null) return v5;
         return v3;
     }
