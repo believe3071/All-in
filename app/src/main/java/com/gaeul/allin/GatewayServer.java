@@ -24276,6 +24276,9 @@ public class GatewayServer extends NanoHTTPD {
             long queueBudgetMs = traeQueueWaitMs();
             if (queueBudgetMs > 0 && req != null) queueBudgetMs = Math.min(queueBudgetMs, Math.max(0L, req.remainingMillis() - 1000));
             call.stream.queueBudget(queueBudgetMs);
+            // 也按“首字”计同一条期限：有的排队连 queue 事件都不发（连 queue_begin 都没有），
+            // 只能以“20 秒内没有第一个字节”当排队超时（r35 那次 208 秒成功、首字 197 秒就是这种）。
+            call.stream.firstByteBudget(queueBudgetMs);
             // Inspect the first semantic event before committing HTTP 200.
             try { call.stream.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { call.error=rejected; call.retry=traeWrongFunction(rejected.code) && traeMayTryNext(req); }
@@ -24593,7 +24596,9 @@ public class GatewayServer extends NanoHTTPD {
         // 每次 queue_timeout 已经花掉 20 秒（traeQueueWaitSeconds），v5 再来 20 秒，
         // attemptBudget 60 秒只够换一次号就耗尽 → 用户看到“只换了一次账号就卡住”。
         if (v3.queueTimeout) return v3;
-        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,0L);
+        // 4011 等其它失败的 v5 兜底也要有首次出字上限：v5 不 4011，但可能同样排队；
+        // 不设限会一直等到 305 秒（17:19:28 用户取消的那条）。设 20 秒，超时就换下一个号。
+        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,traeQueueWaitMs());
         if(v5!=null) return v5;
         return v3;
     }
