@@ -25944,7 +25944,7 @@ public class GatewayServer extends NanoHTTPD {
     private List<RouteTarget> accountCandidates(RouteTarget selected) {
         List<RouteTarget> result=new ArrayList<>();result.add(selected);
         if(selected.account==null || selected.commercialCandidates!=null
-                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity").contains(selected.protocol)
+                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity","trae").contains(selected.protocol)
                 || java.util.Arrays.asList("raccoon","loomy","cline").contains(selected.providerId))return result;
         JSONObject provider=getProviderById(selected.providerId);if(provider==null)return result;
         List<JSONObject> slots=new ArrayList<>(AccountPoolPolicy.routingAccounts(provider));
