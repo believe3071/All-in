@@ -647,6 +647,9 @@ public final class TraeGatewayHttpTest {
             check(lower.contains(prefix+"version: "+version+"\r\n"),"client version "+prefix);
             check(lower.contains(prefix+"version-code: "+code+"\r\n"),"client version code "+prefix);
         }
+        // 4011: the CN gateway refuses the Dalvik default UA; the official client UA must be on the wire.
+        int ua=lower.indexOf("user-agent: ");
+        check(ua>=0 && lower.substring(ua).contains(version.equals("3.4.30")?"trae-cn/3.4.30":"trae-solo-cn/0.1.69"),"official client user agent");
     }
 
     public static void main(String[] args) throws Exception {

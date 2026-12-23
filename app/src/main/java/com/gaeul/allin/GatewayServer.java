@@ -24469,7 +24469,21 @@ public class GatewayServer extends NanoHTTPD {
         } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} for(HttpURLConnection c:contConns){try{c.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(c);} if(req!=null&&conn!=null)req.detach(conn); } }
     }
 
+    /**
+     * Trae CN 的入口顺序：先走带官方 User-Agent 的 llm_utils_chat（v3），失败再回落 /api/agent/v5/generate。
+     * v3 补上官方 UA 之后不再 4011，所以它排第一；v5 保留为后备。
+     */
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,
+                                PrivacyMasker.Session mask,ContextGuard.Result guard) {
+        if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
+        Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
+        if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
+        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard);
+        if(v5!=null) return v5;
+        return v3;
+    }
+
+    private Attempt forwardTraeV3(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
@@ -24477,10 +24491,6 @@ public class GatewayServer extends NanoHTTPD {
         JSONArray rejections=new JSONArray();
         try {
             if(target.account==null) throw new IOException("account missing");
-            if(traeTestOrigin==null && configJson.optBoolean("traeV5", true)) {
-                Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard);
-                if(v5!=null) return v5;
-            }
             if(traeTestOrigin==null && configJson.optBoolean("traeWeb", false)) {
                 Attempt web=forwardTraeWeb(target,payload,stream,requested,mask,guard);
                 if(web!=null) return web;
