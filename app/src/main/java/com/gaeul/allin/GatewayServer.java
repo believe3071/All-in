@@ -24592,12 +24592,9 @@ public class GatewayServer extends NanoHTTPD {
         if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
         Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
         if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
-        // 排队超时直接按优先度换下一个账号：再去 v5 只会再排一份队（v5 也同样排队、白等 20 秒）。
-        // 每次 queue_timeout 已经花掉 20 秒（traeQueueWaitSeconds），v5 再来 20 秒，
-        // attemptBudget 60 秒只够换一次号就耗尽 → 用户看到“只换了一次账号就卡住”。
-        if (v3.queueTimeout) return v3;
-        // 4011 等其它失败的 v5 兜底也要有首次出字上限：v5 不 4011，但可能同样排队；
-        // 不设限会一直等到 305 秒（17:19:28 用户取消的那条）。设 20 秒，超时就换下一个号。
+        // v3 排队超时后仍要试 v5：v5 走 /api/agent/v5/generate，不排 v3 那条队
+        // （16:07 实测 v3 排 250s，v5 8s 就出字）。v5 也失败才按优先度换下一个账号。
+        // 首次出字上限 20 秒（v5 也可能排队，不能无限等）。
         Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,traeQueueWaitMs());
         if(v5!=null) return v5;
         return v3;
