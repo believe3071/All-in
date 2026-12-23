@@ -24286,9 +24286,12 @@ public class GatewayServer extends NanoHTTPD {
     }
     static final class TraeRateHistory {
         private static final long LONG_LIMIT = 30 * 60_000L;
+        // 4011 常几秒就自愈：第一次只锁 5 秒，连着再犯才逐级拉长，封顶 120 秒。
+        // 之前一上来就锁 120 秒（30 分钟后还跳 1800 秒），一次 4011 就把全账号池锁死。
+        private static final int[] COOLDOWN_SECONDS = {5, 10, 20, 30, 60, 120};
         private long previousAsk = -1;
-        private long firstRefusal = -1;
         private boolean afterIdle;
+        private int streak;
 
         synchronized void asked(long now) {
             afterIdle = previousAsk >= 0 && now - previousAsk >= LONG_LIMIT;
@@ -24296,12 +24299,13 @@ public class GatewayServer extends NanoHTTPD {
         }
 
         synchronized int refused(long now) {
-            if (firstRefusal < 0) firstRefusal = afterIdle ? now - LONG_LIMIT : now;
-            return now - firstRefusal >= LONG_LIMIT ? 1800 : 120;
+            if (afterIdle) { streak = 0; afterIdle = false; }
+            streak = Math.min(streak + 1, COOLDOWN_SECONDS.length);
+            return COOLDOWN_SECONDS[streak - 1];
         }
 
         synchronized void answered() {
-            firstRefusal = -1;
+            streak = 0;
             afterIdle = false;
         }
     }
@@ -24342,7 +24346,7 @@ public class GatewayServer extends NanoHTTPD {
         traeRateUntil().put(account, now + seconds * 1000L);
         attempt.retryAfter = Integer.toString(seconds);
         attempt.switchAccount = true;
-        if (seconds == 1800) {
+        if (seconds >= 120) {
             attempt.body = "Trae 账号持续受限，建议 30 分钟后再试，重新登录通常无效（code 4011）";
         }
     }
