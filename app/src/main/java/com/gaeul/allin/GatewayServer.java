@@ -24403,6 +24403,15 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     /** One v5 attempt with a fixed run_context.agent_type. Returns null while it is safe to abandon. */
+    private static byte[] traeV5WireBody(HttpURLConnection conn,JSONObject body,boolean encrypt) throws Exception {
+        String text=body.toString();
+        if(!encrypt) return text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        TraeBodyCrypto.Encrypted sealed=TraeBodyCrypto.encrypt(text,System.currentTimeMillis()/1000L);
+        conn.setRequestProperty("X-Request-Pin",sealed.requestPin);
+        conn.setRequestProperty("X-Requested-At",sealed.requestedAt);
+        return sealed.bodyBase64.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     private Attempt forwardTraeV5Once(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                       PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
                                       String agentType,boolean ownsContext) {
@@ -24423,7 +24432,9 @@ public class GatewayServer extends NanoHTTPD {
             conn.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
             for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
             conn.setRequestProperty("Accept-Encoding","gzip"); conn.setRequestProperty("Connection","close");
-            byte[] bytes=prepared.body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); conn.setFixedLengthStreamingMode(bytes.length);
+            // The official 3.4.x client seals v5 bodies too (X-Request-Pin / X-Requested-At, AES-256-GCM);
+            // upstream decrypts when the pin headers are present and still accepts plaintext without them.
+            byte[] bytes=traeV5WireBody(conn,prepared.body,configJson.optBoolean("traeBodyEncrypt",true)); conn.setFixedLengthStreamingMode(bytes.length);
             if(req!=null){req.check();req.attach(conn);}
             conn.connect();
             if(req!=null)req.check();
@@ -24447,7 +24458,7 @@ public class GatewayServer extends NanoHTTPD {
                 c.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
                 for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) c.setRequestProperty(h.getKey(),h.getValue());
                 c.setRequestProperty("Accept-Encoding","gzip"); c.setRequestProperty("Connection","close");
-                byte[] bb=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); c.setFixedLengthStreamingMode(bb.length);
+                byte[] bb=traeV5WireBody(c,body,configJson.optBoolean("traeBodyEncrypt",true)); c.setFixedLengthStreamingMode(bb.length);
                 if(req!=null){req.check();req.attach(c);}
                 c.connect();
                 try(OutputStream os=c.getOutputStream()){os.write(bb);}
