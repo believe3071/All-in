@@ -24,6 +24,35 @@ public final class TraeStream extends InputStream {
     void settleWith(java.util.function.Function<JSONObject,JSONObject> settlement) {this.settlement=settlement;}
     private int held = -1;
 
+    /** True while the upstream has only sent queue events for this attempt (no answer token yet). */
+    public boolean queueWaiting() { return decoder.queueWaiting; }
+
+    /**
+     * Holds a queued attempt for at most budgetMs. Queue notices stay buffered for the client;
+     * returns true as soon as the answer starts. False means the queue outlived the budget.
+     */
+    public boolean awaitQueueStart(long budgetMs) throws IOException {
+        if (!decoder.queueWaiting) return true;
+        long end = System.currentTimeMillis() + Math.max(0L, budgetMs);
+        java.io.ByteArrayOutputStream held = new java.io.ByteArrayOutputStream();
+        if (pending.length > offset) held.write(pending, offset, pending.length - offset);
+        pending = new byte[0]; offset = 0;
+        while (decoder.queueWaiting && !done && !decoder.terminal) {
+            if (System.currentTimeMillis() >= end) break;
+            check();
+            fill();
+            if (pending.length > 0 && decoder.queueWaiting) { held.write(pending, 0, pending.length); pending = new byte[0]; offset = 0; }
+        }
+        boolean started = !decoder.queueWaiting;
+        if (started && held.size() > 0) {
+            byte[] h = held.toByteArray(), all = new byte[h.length + pending.length];
+            System.arraycopy(h, 0, all, 0, h.length);
+            System.arraycopy(pending, 0, all, h.length, pending.length);
+            pending = all; offset = 0;
+        }
+        return started;
+    }
+
     public TraeStream(InputStream upstream, JSONArray tools, String model, RequestContext request, UsageSink sink) {
         this(upstream,tools,model,request,sink,0);
     }

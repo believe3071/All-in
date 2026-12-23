@@ -16872,20 +16872,25 @@ public class GatewayServer extends NanoHTTPD {
             JSONObject error = root.optJSONObject("error");
             String code = error == null ? root.optString("code", "") : error.optString("code", root.optString("code", ""));
             String type = error == null ? root.optString("type", "") : error.optString("type", "");
-            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type);
+            String message = error == null ? "" : error.optString("message", "");
+            if (message.isEmpty()) message = root.optString("msg", root.optString("message", ""));
+            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type)
+                    || (status == 429 && ("14003".equals(code)
+                            || message.toLowerCase(java.util.Locale.ROOT).contains("too many requests")));
         } catch (RuntimeException malformed) { return false; }
     }
 
     private static boolean workBuddyRateOrQuotaCode(String code) {
         switch (code) {
             case "rate_limit": case "rate_limit_error": case "rate_limit_exceeded": case "requests_rate_limited":
-            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted":
+            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted": case "14003":
                 return true;
             default: return false;
         }
     }
     private static boolean accountSwitchAllowed(Attempt attempt) {
         if(attempt==null || attempt.executionUnknown || attempt.protocolFailure || attempt.stopFallback)return false;
+        if(attempt.switchAccount) return true;
         if(attempt.zcodePatUnavailable) return !attempt.sent;
         if(attempt.localRejection && !"Account is in rate-limit cooldown".equals(attempt.body))return false;
         return attempt.status==429 || attempt.status==402 || attempt.status==401;
@@ -18048,7 +18053,7 @@ public class GatewayServer extends NanoHTTPD {
                         break;
                     }
                     if ("zcode".equals(target.providerId) && last.sent && !last.preSendTransport && last.status!=401 && last.status!=429 && last.status!=403) return last.response;
-                    if ("trae-cn".equals(target.providerId) && last.sent) return last.response;
+                    if ("trae-cn".equals(target.providerId) && last.sent && !last.switchAccount) return last.response;
                     if ("minimax".equals(target.protocol) && last.sent) {
                         if(target.miniLease!=null) minimaxLifecycle().finish(target.miniLease,
                                 last.status<=0?MiniMaxLifecycle.Outcome.UNKNOWN:MiniMaxLifecycle.Outcome.REJECTED,REST_FAIL_MS);
@@ -19783,7 +19788,7 @@ public class GatewayServer extends NanoHTTPD {
         if (r == null) return out;
         r.callObservation=out.callObservation;
         out.ok = r.ok;
-        out.sent = r.sent; out.executionUnknown=r.executionUnknown;
+        out.sent = r.sent; out.executionUnknown=r.executionUnknown; out.switchAccount=r.switchAccount;
         out.workBuddyAuthRejected=r.workBuddyAuthRejected;
         out.localRejection=r.localRejection; out.protocolFailure=r.protocolFailure;out.safeZcodeRejection=r.safeZcodeRejection;out.stopFallback=r.stopFallback;
         out.zcodeModelQuota=r.zcodeModelQuota;
@@ -24013,6 +24018,11 @@ public class GatewayServer extends NanoHTTPD {
         if(traeSettlements==null)traeSettlements=new TraeSettlement();
         return traeSettlements;
     }
+    /** 排队最长等多少秒就按优先度换号；<=0 关闭（config: traeQueueWaitSeconds，默认 20）。 */
+    private long traeQueueWaitMs() {
+        int seconds = configJson.optInt("traeQueueWaitSeconds", 20);
+        return seconds <= 0 ? 0 : seconds * 1000L;
+    }
     // Derive opaque, installation-scoped identifiers without persisting conversation text.
     private String traeSessionId(String account, String explicit, JSONObject payload) throws Exception {
         String kind="named", seed=explicit;
@@ -24314,6 +24324,7 @@ public class GatewayServer extends NanoHTTPD {
         out.traeCreditReset=end;
         out.retryAfter=Long.toString((end-now+999)/1000);
         out.body="Trae 当前账号可用额度已耗尽（code 4008），请在北京时间次日 00:00 后签到，或补充额度后刷新余额";
+        out.switchAccount=true;
     }
 
     private void markTraeRateLimit(Attempt attempt, String account, String code) {
@@ -24322,6 +24333,7 @@ public class GatewayServer extends NanoHTTPD {
         int seconds = traeRateHistory(account).refused(now);
         traeRateUntil().put(account, now + seconds * 1000L);
         attempt.retryAfter = Integer.toString(seconds);
+        attempt.switchAccount = true;
         if (seconds == 1800) {
             attempt.body = "Trae 账号持续受限，建议 30 分钟后再试，重新登录通常无效（code 4011）";
         }
@@ -24557,7 +24569,7 @@ public class GatewayServer extends NanoHTTPD {
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
         Attempt v3=forwardTraeV3(target,payload,stream,requested,mask,guard);
-        if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown) return v3;
+        if(v3.ok || v3.stopFallback || v3.localRejection || v3.protocolFailure || v3.executionUnknown || v3.switchAccount) return v3;
         Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard);
         if(v5!=null) return v5;
         return v3;
@@ -24578,7 +24590,7 @@ public class GatewayServer extends NanoHTTPD {
             String selectedAccount=target.account.optString("id");
             Long rateUntil=traeRateUntil().get(selectedAccount);
             if(rateUntil!=null && rateUntil>System.currentTimeMillis()) {
-                out.status=429;out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";out.response=errorResponse(429,out.body);out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));return out;
+                out.status=429;out.switchAccount=true;out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";out.response=errorResponse(429,out.body);out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));return out;
             }
             markTraeCreditLimit(out,selectedAccount,false);
             if(out.traeCreditReset>0) {
@@ -24679,6 +24691,19 @@ public class GatewayServer extends NanoHTTPD {
                     markTraeRateLimit(out, selectedAccount, call.code);
                     out.response=traeErrorResponse(out,rejections);
                     if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);
+                    return out;
+                }
+                // 排队超时换号：Trae 的排队是流内事件（queue_begin/request_wait_in_queue），不是失败状态。
+                // 排队期间还没给客户端发过任何正文，正好在交付前判断；超时就按优先度换下一个账号。
+                long queueBudget = traeQueueWaitMs();
+                if (queueBudget > 0 && req != null) queueBudget = Math.min(queueBudget, Math.max(0L, req.remainingMillis() - 1000));
+                if (queueBudget > 0 && call.stream.queueWaiting() && !call.stream.awaitQueueStart(queueBudget)) {
+                    recordRowFailureMeta(U_ROW.get(), "read_response_body", "queue_timeout", "queue_timeout");
+                    traeRelease(call, req, true); call = null;
+                    out.status = 429; out.switchAccount = true; out.retryAfter = "1";
+                    out.body = "Trae 排队超过 " + (queueBudget / 1000) + " 秒，按优先度换下一个账号";
+                    out.response = traeErrorResponse(out, rejections);
+                    out.response.addHeader("Retry-After", out.retryAfter);
                     return out;
                 }
                 traeRateHistory(selectedAccount).answered();
@@ -25243,6 +25268,8 @@ public class GatewayServer extends NanoHTTPD {
         boolean affinitySemanticComplete;
         boolean ok;
         boolean sent;
+        /** 排队超时或 4011 限流：本次请求按优先度换下一个账号，不是终态失败。 */
+        boolean switchAccount;
         /** 异常发生在 conn.getOutputStream() 建连/TLS 握手完成之前（尚未写出任何请求字节）。 */
         boolean preSendTransport;
         /** 异常链明确命中本机代理不可达或中间 TLS 记录损坏（bad record MAC / EPROTO / proxyconnect / socks connect）。 */
