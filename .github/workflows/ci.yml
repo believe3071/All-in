@@ -13,20 +13,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v3
-      - uses: actions/setup-node@v4
+      - uses: gradle/actions/setup-gradle@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - uses: browser-actions/setup-chrome@v1
+      - uses: browser-actions/setup-chrome@v2
         id: chrome
         with:
           chrome-version: '157.0.8103.78'
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
@@ -64,7 +64,7 @@ jobs:
         run: |
           if ($env:RUNNER_OS -eq "Windows") { ./gradlew.bat assembleDebug --no-daemon }
           else { ./gradlew assembleDebug --no-daemon }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.os == 'ubuntu-latest' && 'all-in-debug-apk' || 'all-in-debug-apk-windows' }}
           path: app/build/outputs/apk/debug/*.apk
