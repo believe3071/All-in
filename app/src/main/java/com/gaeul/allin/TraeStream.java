@@ -38,7 +38,13 @@ public final class TraeStream extends InputStream {
         if (pending.length > offset) held.write(pending, offset, pending.length - offset);
         pending = new byte[0]; offset = 0;
         while (decoder.queueWaiting && !done && !decoder.terminal) {
-            if (System.currentTimeMillis() >= end) break;
+            long left = end - System.currentTimeMillis();
+            if (left <= 0) break;
+            if (!reader.ready()) {
+                // 排队期间上游可能长期不发任何事件：不能阻塞在 read() 上，改轮询 ready() 到点就停。
+                try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+                continue;
+            }
             check();
             fill();
             if (pending.length > 0 && decoder.queueWaiting) { held.write(pending, 0, pending.length); pending = new byte[0]; offset = 0; }
@@ -71,7 +77,7 @@ public final class TraeStream extends InputStream {
         this.request = request; this.sink = sink;
     }
     private void check() throws IOException { if (request != null) request.check(); }
-    private int next() throws IOException { int c; if (held >= 0) { c=held; held=-1; } else { try { c=reader.read(); } catch (IOException ex) { throw new IOException("Trae 上游读取失败"); } } return c; }
+    private int next() throws IOException { int c; if (held >= 0) { c=held; held=-1; } else { try { c=reader.read(); } catch (java.net.SocketTimeoutException stalled) { throw stalled; } catch (IOException ex) { throw new IOException("Trae 上游读取失败"); } } return c; }
     private String line() throws IOException {
         StringBuilder s=new StringBuilder();
         while (true) {
