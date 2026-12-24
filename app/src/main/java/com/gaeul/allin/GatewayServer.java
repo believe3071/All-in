@@ -18039,7 +18039,7 @@ public class GatewayServer extends NanoHTTPD {
                     // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx / 无码 429 若只做本次
                     // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
                     // 已有明确业务码的（4011/4008/5900000/4001）仍走各自专门冷却。
-                    if(!last.ok && last.sent && accountSwitchAllowed(last)
+                    if(!last.ok && last.sent && accountSwitchAllowed(last) && !skipBare429Cooldown
                             && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
                             && (last.status==401 || last.status==402 || last.status==403
                                 || last.status==429 || last.status>=500)) {
