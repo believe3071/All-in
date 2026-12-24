@@ -185,11 +185,18 @@
   function requestHostTap(element) {
     try {
       var rect = element.getBoundingClientRect();
+      var vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      // 按钮若在折叠区外，先滚到屏幕中部，保证坐标落在 WebView 可视区域内。
+      if (rect.top < 20 || rect.bottom > vh - 20) {
+        try { element.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+      }
+      rect = element.getBoundingClientRect();
       var id = ++st.tapSeq;
-      st.tap = { id: id, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, dpr: window.devicePixelRatio || 1 };
+      st.tap = { id: id, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, dpr: window.devicePixelRatio || 1 };
+      trace('tap#' + id + ' css=' + Math.round(st.tap.x) + ',' + Math.round(st.tap.y) + ' rect=' + Math.round(rect.width) + 'x' + Math.round(rect.height));
       report();
       return new Promise(function (resolve) {
-        var deadline = Date.now() + 4000;
+        var deadline = Date.now() + 8000;
         var timer = setInterval(function () {
           if (st.tapAck >= id) { clearInterval(timer); st.tap = null; resolve(true); }
           else if (Date.now() > deadline) { clearInterval(timer); st.tap = null; resolve(false); }
@@ -208,10 +215,9 @@
       try { var p2 = JSON.parse(text); message = String(p2.message || p2.msg || (p2.data && p2.data.biz_error && p2.data.biz_error.message) || ''); } catch (e) {}
       var path = '';
       try { path = new URL(entry.url, location.href).pathname; } catch (e) { path = entry.url; }
-      var hasBiz = (entry.req || '').indexOf('biz_params') >= 0 || (entry.req || '').indexOf('AgwCommonParam') >= 0;
-      var tail = hasBiz ? '' : ' 无biz_params';
-      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path + tail;
-      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path + tail;
+      if (path.indexOf('landing/checkin') >= 0 && entry.req) trace('checkinReq ' + String(entry.req).slice(0, 120));
+      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
+      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
     }
     return '';
   }
@@ -266,36 +272,28 @@
       }
       st.stage = 'click';
       report();
-      try { button.click(); trace('clicked daily_signin button'); } catch (e) { trace('click failed ' + e); }
-      await sleep(2500);
-      dismissDialogs();
-      var settled = await waitSettled(9000);
-      if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
-      // 按钮还在：等 SDK 再初始化一会儿后重点一次并复核
-      var again = cardButton();
-      if (again) {
-        await sleep(4000);
-        again = cardButton();
+      // 710010702 根因：活动页风控拒绝 isTrusted=false 的 HTMLElement.click()。
+      // 官方实测对照：脚本 .click() 回 710010702，原生触摸事件(isTrusted=true)才能成功。
+      // 所以优先用宿主 MotionEvent 点真实按钮，最多试两次；都不行再退回 .click() 兜底。
+      var settled = false;
+      for (var attempt = 1; attempt <= 2 && !settled; attempt++) {
+        var target = cardButton();
+        if (!target) break;
+        var tapped = await requestHostTap(target);
+        trace('host tap#' + attempt + ' ' + tapped);
+        await sleep(2000);
+        dismissDialogs();
+        settled = await waitSettled(8000);
+        if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
+        if (attempt === 1) await sleep(2500);
       }
-      if (again) {
-        try { again.click(); trace('second click'); } catch (e) {}
+      var fallbackBtn = cardButton();
+      if (fallbackBtn) {
+        try { fallbackBtn.click(); trace('fallback js click'); } catch (e) {}
         await sleep(2500);
         dismissDialogs();
-        settled = await waitSettled(9000);
+        settled = await waitSettled(8000);
         if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
-      }
-      // 页面可能只认真实触摸（isTrusted）：交给宿主用 MotionEvent 在按钮位置点一下。
-      var third = cardButton();
-      if (third) {
-        trace('requesting host tap');
-        var tapped = await requestHostTap(third);
-        trace('host tap ' + tapped);
-        if (tapped) {
-          await sleep(2500);
-          dismissDialogs();
-          settled = await waitSettled(9000);
-          if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
-        }
       }
       var reason = describeNet();
       finish({ outcome: 'failed', code: 'click_no_effect', message: '已点击签到按钮但页面状态未变化' + (reason ? '（' + reason + '）' : '') });

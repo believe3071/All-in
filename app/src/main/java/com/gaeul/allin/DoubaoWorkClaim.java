@@ -44,7 +44,7 @@ final class DoubaoWorkClaim {
     static final String ASSET = "doubao_claim.js";
     static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 SamanthaDoubao/2.33.5";
     static final long PAGE_TIMEOUT_MS = 45_000L;
-    static final long TOTAL_TIMEOUT_MS = 90_000L;
+    static final long TOTAL_TIMEOUT_MS = 110_000L;
     private static final Object ASSET_LOCK = new Object();
     private static String scriptCache;
 
@@ -315,28 +315,57 @@ final class DoubaoWorkClaim {
             }
         }
 
-        /** 页面点击无效时，用真实触摸事件（isTrusted）在按钮坐标点一下。 */
+        /**
+         * 用真实触摸事件（isTrusted）在按钮坐标点一下。
+         * 注意：JS 传来的 rect 是 CSS 像素（相对可视视口），WebView 的 View 坐标要用
+         * view.getScale()（宽视口下不等于 devicePixelRatio）换算并减去滚动偏移；
+         * DOWN 与 UP 必须留出真实时间间隔，否则手势识别器会丢弃这次点击。
+         */
         private void performTap(JSONObject tap, long id) {
-            final float dpr = (float) tap.optDouble("dpr", 1);
-            if (!(dpr > 0) || dpr > 8) return;
-            final float x = (float) (tap.optDouble("x", 0) * dpr);
-            final float y = (float) (tap.optDouble("y", 0) * dpr);
-            if (!(x > 0) || !(y > 0)) return;
-            final boolean[] ok = {false};
+            final double cssX = tap.optDouble("x", -1);
+            final double cssY = tap.optDouble("y", -1);
+            if (!(cssX >= 0) || !(cssY >= 0) || cssX > 20000 || cssY > 50000) { ackTap(id); return; }
+            final float[] xy = new float[2];
+            final long[] downAt = {0L};
+            final boolean[] ok = {false, false};
             postAndWait(new Runnable() {
                 @Override public void run() {
                     WebView view = webView;
                     if (view == null) return;
-                    long down = SystemClock.uptimeMillis();
-                    MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
-                    MotionEvent release = MotionEvent.obtain(down, down + 80, MotionEvent.ACTION_UP, x, y, 0);
-                    try { press.setSource(InputDevice.SOURCE_TOUCHSCREEN); release.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
+                    float scale = view.getScale();
+                    if (!(scale > 0) || scale > 8) scale = (float) tap.optDouble("dpr", 1);
+                    if (!(scale > 0) || scale > 8) scale = 1f;
+                    float x = (float) (cssX * scale) - view.getScrollX();
+                    float y = (float) (cssY * scale) - view.getScrollY();
+                    xy[0] = x; xy[1] = y;
+                    downAt[0] = SystemClock.uptimeMillis();
+                    MotionEvent press = MotionEvent.obtain(downAt[0], downAt[0], MotionEvent.ACTION_DOWN, x, y, 0);
+                    try { press.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
+                    try { ok[0] = view.dispatchTouchEvent(press); } catch (Throwable ignored) { } finally { press.recycle(); }
                     try {
-                        ok[0] = view.dispatchTouchEvent(press);
-                        view.dispatchTouchEvent(release);
-                    } catch (Throwable ignored) { } finally { press.recycle(); release.recycle(); }
+                        android.util.Log.d("AllInDoubao", "tap down id=" + id + " scale=" + scale
+                                + " view=" + view.getWidth() + "x" + view.getHeight()
+                                + " xy=" + x + "," + y + " ok=" + ok[0]);
+                    } catch (Throwable ignored) { }
                 }
             });
+            sleep(130);
+            postAndWait(new Runnable() {
+                @Override public void run() {
+                    WebView view = webView;
+                    if (view == null) return;
+                    long now = SystemClock.uptimeMillis();
+                    long dt = downAt[0] > 0 ? downAt[0] : now - 120;
+                    MotionEvent release = MotionEvent.obtain(dt, now, MotionEvent.ACTION_UP, xy[0], xy[1], 0);
+                    try { release.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
+                    try { ok[1] = view.dispatchTouchEvent(release); } catch (Throwable ignored) { } finally { release.recycle(); }
+                    try { android.util.Log.d("AllInDoubao", "tap up id=" + id + " ok=" + ok[1]); } catch (Throwable ignored) { }
+                }
+            });
+            ackTap(id);
+        }
+
+        private void ackTap(final long id) {
             postAndWait(new Runnable() {
                 @Override public void run() {
                     WebView view = webView;
