@@ -4131,6 +4131,11 @@ public class GatewayServer extends NanoHTTPD {
                 // The status balance is not evidence of this attempt's newly granted reward.
                 JSONObject result=new JSONObject().put("outcome",raw.optString("outcome","unknown"));
                 if("done".equals(raw.optString("outcome"))){JSONObject status=raw.optJSONObject("status");result.put("verified",status!=null&&Boolean.TRUE.equals(status.opt("checked_in"))).put("evidenceType","official_status").put("message","今日签到状态已确认；上游未提供本次新增奖励数额");}
+                Object credit=raw.opt("credit");
+                if("done".equals(raw.optString("outcome")) && credit instanceof Number && ((Number)credit).doubleValue()>0) {
+                    String amount=java.math.BigDecimal.valueOf(((Number)credit).doubleValue()).stripTrailingZeros().toPlainString();
+                    result.put("outcome","claimed").put("credit",credit).put("message","本次领取 "+amount+" 积分。");
+                }
                 return result;
             }
             if("zcode".equals(provider)) {
@@ -24691,14 +24696,6 @@ public class GatewayServer extends NanoHTTPD {
             if(out.traeCreditReset==0) {
                 out.status=429; out.switchAccount=true;
                 out.body="Trae 当前账号额度不足（code 4008），已降至低优先级保持 30 分钟，按优先度换下一个账号";
-            }
-        } else if("5900000".equals(code)) {
-            out.accountExhausted=true;
-            markTraeCreditLimit(out,accountId,true);
-            demoteAccount("trae-cn",accountId,System.currentTimeMillis()+TRAE_CREDIT_DEMOTE_MS);
-            if(out.traeCreditReset==0) {
-                out.status=429; out.switchAccount=true;
-                out.body="Trae 当前账号额度已耗尽（code 5900000），已降至低优先级保持 30 分钟，按优先度换下一个账号";
             }
         } else if(status==401 || status==402 || status==403 || status==429 || status>=500) {
             // 保留原有的报错自动换号：鉴权/额度/限流/上游 5xx 都按优先度换下一个账号。

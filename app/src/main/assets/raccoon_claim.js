@@ -298,7 +298,7 @@
     if (!acked) return 'timeout';
     var deadline = Date.now() + 14000;
     while (Date.now() < deadline) {
-      if (ev.respSeq > ev.handledResp) return 'resp';
+      if (ev.respSeq > ev.handledResp && ev.lastResp && ev.lastResp.seq === ev.respSeq) return 'resp';
       if (isVisible(document.getElementById('aliyunCaptcha-sliding-refresh'))) return 'rejected';
       if (ev.closeSeq > 0) return 'rejected';
       await sleep(120);
@@ -329,6 +329,7 @@
     while (Date.now() < deadline) {
       if (ev.respSeq > ev.handledResp) {
         var response = ev.lastResp;
+        if (!response || response.seq !== ev.respSeq) { await sleep(60); continue; }
         ev.handledResp = ev.respSeq;
         lastSliderSig = '';
         var code = payloadCode(response.payload);

@@ -359,7 +359,20 @@ public final class TraeAuth {
         String base="/trae/api/v2/ug/checkin_credits/"; JSONObject first=checkinCall(a,base+"status",network,ctx);String code=businessCode(first);if(!code.isEmpty()&&!code.equals("0"))throw new Failure("checkin_status_rejected");JSONObject out=new JSONObject();out.put("status",first);
         if(!claim){out.put("outcome","status");return out;}if(first.optBoolean("checked_in",false)){out.put("outcome","done");return out;}if(!first.has("enable")||!first.optBoolean("enable",false)){out.put("outcome",first.has("enable")?"inactive":"unknown");return out;}
         JSONObject response=checkinCall(a,base+"claim",network,ctx);out.put("claim",response);code=businessCode(response);if("9074".equals(code)){out.put("outcome","ineligible");out.put("message","9074：上游拒绝签到；此版本不执行备用请求");return out;}if("9095".equals(code)){out.put("outcome","ineligible");return out;}if(!code.isEmpty()&&!code.equals("0")){out.put("outcome","rejected");return out;}
-        try {JSONObject after=checkinCall(a,base+"status",network,ctx);out.put("status",after);String c=businessCode(after);out.put("outcome",(c.isEmpty()||c.equals("0"))&&after.optBoolean("checked_in",false)?"done":"unknown");}catch(Exception e){out.put("outcome","unknown");}return out;
+        try {JSONObject after=checkinCall(a,base+"status",network,ctx);out.put("status",after);String c=businessCode(after);out.put("outcome",(c.isEmpty()||c.equals("0"))&&after.optBoolean("checked_in",false)?"done":"unknown");Double delta=checkinCreditDelta(first,after);if(delta!=null)out.put("credit",delta);}catch(Exception e){out.put("outcome","unknown");}return out;
+    }
+    /** Only a positive official balance delta between the pre-claim and post-claim status is credit for this attempt. */
+    private static Double checkinCreditDelta(JSONObject before,JSONObject after) {
+        if(before==null||after==null)return null;
+        for(String key:new String[]{"credits","extra_credits"}) {
+            Object x=before.opt(key),y=after.opt(key);
+            if(!(x instanceof Number)||!(y instanceof Number))continue;
+            double b=((Number)x).doubleValue(),a=((Number)y).doubleValue();
+            if(!Double.isFinite(b)||!Double.isFinite(a)||a<=b)continue;
+            double delta=a-b;
+            if(Double.isFinite(delta)&&delta>0&&delta<1e12)return delta;
+        }
+        return null;
     }
     // Consumer login may report either registered China domain. Never accept suffix matches.
     static boolean consumerCallbackHost(String value,boolean authOnly) {
