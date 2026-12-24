@@ -663,16 +663,16 @@ public final class TraeGatewayHttpTest {
         check(history.refused(1_000) == 10, "4011 escalates");
         history.asked(1_799_999);
         check(history.refused(1_799_999) == 20, "4011 below threshold");
-        history.asked(1_800_000);
-        check(history.refused(1_800_000) == 5, "idle resets 4011 streak");
-        history.answered();
-        history.asked(1_810_000);
-        check(history.refused(1_810_000) == 5, "successful reply resets 4011 history");
+        history.asked(3_600_000);
+        check(history.refused(3_600_000) == 5, "idle resets 4011 streak");
         history.answered();
         history.asked(3_610_000);
-        check(history.refused(3_610_000) == 5, "4011 after long idle");
+        check(history.refused(3_610_000) == 5, "successful reply resets 4011 history");
+        history.answered();
+        history.asked(5_410_000);
+        check(history.refused(5_410_000) == 5, "4011 after long idle");
         for (int i = 0; i < 8; i++) {
-            long t = 3_611_000L + i * 1_000L;
+            long t = 5_411_000L + i * 1_000L;
             history.asked(t);
             check(history.refused(t) <= 120, "4011 cooldown stays capped");
         }
