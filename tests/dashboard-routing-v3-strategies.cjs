@@ -57,7 +57,7 @@ ${sheetMarkup}
 <pre id="result">WAIT</pre>
 <script>
 const nativeMatchMedia = window.matchMedia.bind(window);
-window.matchMedia = query => query === '(prefers-reduced-transparency: reduce)'
+window.matchMedia = query => /prefers-reduced-(transparency|motion)/.test(String(query))
   ? {matches: false, addEventListener() {}, removeEventListener() {}}
   : nativeMatchMedia(query);
 const API_BASE = '';

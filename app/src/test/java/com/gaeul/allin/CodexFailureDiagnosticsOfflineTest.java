@@ -91,6 +91,7 @@ public final class CodexFailureDiagnosticsOfflineTest {
                     "TLS truncation yields one failure without declaring the response complete");
             check(!result.body.contains(sensitiveMessage), "TLS exception details stay private");
             check(opened.get() == 1 && readsAfterMessage.get() == 1 && unused.requests.isEmpty(), "truncated request is not retried");
+            for (int wait = 0; wait < 200 && disconnected.get() == 0; wait++) Thread.sleep(10);
             check(disconnected.get() > 0, "failed upstream connection released");
             check(reported.equals("Responses upstream TLS read failed before completion"), "TLS read error classified: " + reported);
         }

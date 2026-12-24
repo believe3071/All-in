@@ -18023,19 +18023,6 @@ public class GatewayServer extends NanoHTTPD {
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
                         rememberAccountRefusal(target,last);
-                    // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx / 无码 429 若只做本次
-                    // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
-                    // 已有明确业务码的（4011/4008/5900000/4001）仍走各自专门冷却。
-                    if(!last.ok && last.sent && accountSwitchAllowed(last)
-                            && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
-                            && (last.status==401 || last.status==402 || last.status==403
-                                || last.status==429 || last.status>=500)) {
-                        String failureBody=last.body==null?"":last.body;
-                        boolean typedCode=failureBody.contains("code 4011")||failureBody.contains("code 4008")
-                                ||failureBody.contains("code 5900000")||failureBody.contains("code 4001");
-                        if(!typedCode) demoteAccount(target.providerId,target.account.optString("id"),
-                                System.currentTimeMillis()+ACCOUNT_DEMOTE_MS);
-                    }
                     if (last.ok) {
                         success = true;
                         if(request!=null && last.affinitySemanticComplete) request.affinitySemantic.set(true);
@@ -19377,12 +19364,8 @@ public class GatewayServer extends NanoHTTPD {
     /** 其它失败（5xx/网络/403/404/408）：短暂回避 */
     private static final long REST_FAIL_MS = 30L * 1000L;
 
-    /** 账号级故障后的降级保持：无码 401/5xx 也记，避免下一请求按优先度重新撞回坏号。 */
-    private static final long ACCOUNT_DEMOTE_MS = 15L * 60L * 1000L;
-    /** Trae 4008/5900000 额度不足：比无码故障保持更久，避免每次新请求都先撞空号。 */
+    /** Trae 4008 额度不足：跨请求降级保持 30 分钟，避免每次新请求都先撞空号。 */
     private static final long TRAE_CREDIT_DEMOTE_MS = 30L * 60L * 1000L;
-    /** refresh 吊销（12153）不会自愈，长封到次日，只能重登恢复。 */
-    private static final long ACCOUNT_REVOKED_DEMOTE_MS = 24L * 60L * 60L * 1000L;
     private java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil;
     private synchronized java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil() {
         if (accountDemoteUntil == null) accountDemoteUntil = new java.util.concurrent.ConcurrentHashMap<>();
@@ -24285,6 +24268,7 @@ public class GatewayServer extends NanoHTTPD {
         }
         HttpURLConnection conn; OutboundLimiter.Ticket ticket; TraeStream stream; TraeUsage usage;
         int status, upstreamHttp; String code, body, plan; boolean retry; TraeProtocol.UpstreamError error;
+        boolean queueTimeout;
     }
     private void traeRelease(TraeCall call,RequestContext req,boolean closeStream) {
         if(call==null) return;

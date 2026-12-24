@@ -177,6 +177,30 @@ public final class TraeV5 {
         "<invoke", "<antml:invoke", "</antml:invoke", "<function=",
         "<｜DSML｜", "<|DSML|", "</｜DSML｜", "</|DSML|"
     };
+    /** Flatten OpenAI message content (string, or array of text parts) into plain text. */
+    static String textOf(Object content) {
+        if (content == null || content == JSONObject.NULL) return "";
+        if (content instanceof String) return (String) content;
+        if (content instanceof JSONArray) {
+            JSONArray a = (JSONArray) content;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < a.length(); i++) {
+                Object p = a.opt(i);
+                if (p instanceof JSONObject) {
+                    JSONObject o = (JSONObject) p;
+                    String t = o.optString("text", "");
+                    if (t.isEmpty()) t = o.optString("content", "");
+                    if (!t.isEmpty()) { if (sb.length() > 0) sb.append('\n'); sb.append(t); }
+                } else if (p instanceof String) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append((String) p);
+                }
+            }
+            return sb.toString();
+        }
+        return String.valueOf(content);
+    }
+
     static String safeTranscriptText(String s) {
         if (s == null || s.isEmpty()) return s;
         String out = s;
@@ -193,7 +217,7 @@ public final class TraeV5 {
             String block = "";
             if ("assistant".equals(role)) {
                 StringBuilder b = new StringBuilder();
-                String txt = safeTranscriptText(TraeWeb.textOf(m.opt("content")).trim());
+                String txt = safeTranscriptText(textOf(m.opt("content")).trim());
                 if (!txt.isEmpty()) b.append("Assistant: ").append(txt);
                 JSONArray tcs = m.optJSONArray("tool_calls");
                 if (tcs != null) for (int i = 0; i < tcs.length(); i++) {
@@ -208,9 +232,9 @@ public final class TraeV5 {
                 }
                 block = b.toString();
             } else if ("tool".equals(role)) {
-                block = "Tool(" + safeTranscriptText(m.optString("tool_call_id", "")) + "): " + safeTranscriptText(TraeWeb.textOf(m.opt("content")).trim());
+                block = "Tool(" + safeTranscriptText(m.optString("tool_call_id", "")) + "): " + safeTranscriptText(textOf(m.opt("content")).trim());
             } else {
-                String txt = safeTranscriptText(TraeWeb.textOf(m.opt("content")).trim());
+                String txt = safeTranscriptText(textOf(m.opt("content")).trim());
                 if (!txt.isEmpty()) block = "User: " + txt;
             }
             if (block.isEmpty()) continue;
@@ -255,7 +279,7 @@ public final class TraeV5 {
             if (m == null) continue;
             String role = m.optString("role", "").trim().toLowerCase(Locale.ROOT);
             if ("system".equals(role) || "developer".equals(role)) {
-                String t = TraeWeb.textOf(m.opt("content")).trim();
+                String t = textOf(m.opt("content")).trim();
                 if (!t.isEmpty()) { if (sys.length() > 0) sys.append("\n\n"); sys.append(t); }
             } else turns.add(m);
         }
@@ -273,7 +297,7 @@ public final class TraeV5 {
         String lastRole = turns.get(turns.size() - 1).optString("role", "").trim().toLowerCase(Locale.ROOT);
         String userText;
         if (turns.size() == 1 && "user".equals(lastRole)) {
-            userText = TraeWeb.textOf(turns.get(0).opt("content")).trim();
+            userText = textOf(turns.get(0).opt("content")).trim();
             if (userText.isEmpty()) userText = "Hello";
         } else {
             userText = "## Conversation Transcript\n\n" + transcript(turns)
