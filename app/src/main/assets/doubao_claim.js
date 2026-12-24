@@ -27,6 +27,47 @@
       if (net.length < 20) net.push({ url: String(url || '').slice(0, 180), status: status, body: String(text || '').slice(0, 260), req: String(requestBody || '').slice(0, 300) });
     } catch (e) {}
   }
+  // 监听真实到达页面的指针/点击事件：确认宿主 MotionEvent 是否真的落在签到卡片上且 isTrusted=true。
+  (function events() {
+    try {
+      var kinds = ['pointerdown', 'touchstart', 'mousedown', 'pointerup', 'touchend', 'mouseup', 'click'];
+      kinds.forEach(function (kind) {
+        document.addEventListener(kind, function (ev) {
+          try {
+            if (kind === 'pointerup' || kind === 'touchend' || kind === 'mouseup') return;
+            var host = card();
+            var inside = !!(host && ev.target && host.contains(ev.target));
+            var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '?';
+            var x = ev.clientX !== undefined ? Math.round(ev.clientX) : -1;
+            var y = ev.clientY !== undefined ? Math.round(ev.clientY) : -1;
+            trace('ev ' + kind + ' trust=' + ev.isTrusted + ' inCard=' + inside + ' target=' + tag + ' xy=' + x + ',' + y);
+          } catch (e) {}
+        }, true);
+      });
+    } catch (e) {}
+  })();
+
+  function clearCoveringOverlays(target) {
+    try {
+      var r = target.getBoundingClientRect();
+      var hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      var hitTag = hit && hit.tagName ? hit.tagName.toLowerCase() : 'null';
+      var hitClass = hit && hit.className && typeof hit.className === 'string' ? '.' + hit.className.split(/\s+/).slice(0, 2).join('.') : '';
+      var inTarget = !!(hit && target.contains(hit));
+      trace('hitTest inBtn=' + inTarget + ' el=' + hitTag + hitClass.slice(0, 60) + ' disabled=' + !!target.disabled);
+      if (!inTarget) {
+        // 顶部可能有引导浮层/弹窗遮罩挡住了坐标点击：尝试 ESC 和常见关闭按钮。
+        try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true })); } catch (e) {}
+        var closes = document.querySelectorAll('[aria-label="关闭"], [aria-label="Close"], [class*="close-btn"], [class*="modalClose"], [class*="dialogClose"], button[class*="close"], div[role="button"][class*="close"]');
+        for (var i = 0; i < closes.length && i < 8; i++) {
+          if (visible(closes[i]) && !closes[i].closest(CARD_SELECTOR)) {
+            try { closes[i].click(); trace('closed overlay ' + i); } catch (e) {}
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
   (function hook() {
     try {
       var originalFetch = window.fetch;
@@ -215,7 +256,11 @@
       try { var p2 = JSON.parse(text); message = String(p2.message || p2.msg || (p2.data && p2.data.biz_error && p2.data.biz_error.message) || ''); } catch (e) {}
       var path = '';
       try { path = new URL(entry.url, location.href).pathname; } catch (e) { path = entry.url; }
-      if (path.indexOf('landing/checkin') >= 0 && entry.req) trace('checkinReq ' + String(entry.req).slice(0, 120));
+      if (path.indexOf('landing/checkin') >= 0) {
+        var q = '';
+        try { var u = new URL(entry.url, location.href); var params = []; u.searchParams.forEach(function (v, k) { params.push(k + (k === 'a_bogus' || k === 'msToken' ? ':len' + String(v).length : '=' + String(v).slice(0, 20))); }); q = params.join('&'); } catch (e) {}
+        trace('checkinInfo req=' + String(entry.req || '').slice(0, 120) + ' resp=' + String(entry.body || '').slice(0, 120) + ' q=' + q.slice(0, 900));
+      }
       if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
       if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
     }
@@ -279,6 +324,9 @@
       for (var attempt = 1; attempt <= 2 && !settled; attempt++) {
         var target = cardButton();
         if (!target) break;
+        clearCoveringOverlays(target);
+        await sleep(400);
+        target = cardButton() || target;
         var tapped = await requestHostTap(target);
         trace('host tap#' + attempt + ' ' + tapped);
         await sleep(2000);
