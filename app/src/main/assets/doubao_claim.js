@@ -19,7 +19,11 @@
   var net = [];
   var netAll = [];
   function recordAll(url, status) {
-    try { if (netAll.length < 60) netAll.push(String(url || '').replace(/^https?:\/\/[^/]+/, '').slice(0, 90) + ' ' + status); } catch (e) {}
+    try {
+      var u = String(url || '');
+      if (netAll.length < 60) netAll.push(u.replace(/^https?:\/\/[^/]+/, '').slice(0, 90) + ' ' + status);
+      if (u.indexOf('/alice/') >= 0 && u.indexOf('checkin') >= 0) trace('reqNow ' + u.replace(/^https?:\/\/[^/]+/, '').slice(0, 70) + ' status=' + status + ' t=' + (Date.now() % 100000));
+    } catch (e) {}
   }
   function recordNet(url, status, text, requestBody) {
     recordAll(url, status);
@@ -37,10 +41,12 @@
             if (kind === 'pointerup' || kind === 'touchend' || kind === 'mouseup') return;
             var host = card();
             var inside = !!(host && ev.target && host.contains(ev.target));
+            var sameBtn = ev.target === cardButton();
             var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '?';
+            var cls = ev.target && typeof ev.target.className === 'string' ? '.' + ev.target.className.split(/\s+/)[0] : '';
             var x = ev.clientX !== undefined ? Math.round(ev.clientX) : -1;
             var y = ev.clientY !== undefined ? Math.round(ev.clientY) : -1;
-            trace('ev ' + kind + ' trust=' + ev.isTrusted + ' inCard=' + inside + ' target=' + tag + ' xy=' + x + ',' + y);
+            trace('ev ' + kind + ' trust=' + ev.isTrusted + ' inCard=' + inside + ' sameBtn=' + sameBtn + ' target=' + tag + cls + ' xy=' + x + ',' + y);
           } catch (e) {}
         }, true);
       });
@@ -317,6 +323,21 @@
       }
       st.stage = 'click';
       report();
+      try {
+        var hostEl = card();
+        var btns = hostEl.querySelectorAll('button');
+        var desc = [];
+        for (var bi = 0; bi < btns.length; bi++) {
+          var bRect = btns[bi].getBoundingClientRect();
+          desc.push(bi + ':' + (btns[bi].textContent || '').trim().slice(0, 10) + '[' + Math.round(bRect.x) + ',' + Math.round(bRect.y) + ' ' + Math.round(bRect.width) + 'x' + Math.round(bRect.height) + (btns[bi].disabled ? ' dis' : '') + ']');
+        }
+        var cb = cardButton();
+        var propsKeys = [];
+        if (cb) {
+          for (var pk in cb) { if (pk.indexOf('__reactProps$') === 0) { for (var kk in cb[pk]) propsKeys.push(kk + ':' + typeof cb[pk][kk]); } }
+        }
+        trace('dom btns(' + btns.length + ') ' + desc.join(' ') + ' react=' + propsKeys.join(','));
+      } catch (e) { trace('dom err ' + e); }
       // 710010702 根因：活动页风控拒绝 isTrusted=false 的 HTMLElement.click()。
       // 官方实测对照：脚本 .click() 回 710010702，原生触摸事件(isTrusted=true)才能成功。
       // 所以优先用宿主 MotionEvent 点真实按钮，最多试两次；都不行再退回 .click() 兜底。
