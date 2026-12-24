@@ -16,6 +16,47 @@
   var DIALOG_BUTTONS = ['知道了', '我知道了', '确定', '好的', '关闭'];
 
   var st = { stage: 'boot', outcome: null, result: null, message: '' };
+  var net = [];
+  function recordNet(url, status, text) {
+    try {
+      if (net.length < 20) net.push({ url: String(url || '').slice(0, 180), status: status, body: String(text || '').slice(0, 260) });
+    } catch (e) {}
+  }
+  (function hook() {
+    try {
+      var originalFetch = window.fetch;
+      if (originalFetch) {
+        window.fetch = function () {
+          var args = arguments;
+          var url = '';
+          try { url = String((args[0] && args[0].url) || args[0] || ''); } catch (e) {}
+          var pending = originalFetch.apply(this, args);
+          if (/campaign|reward|checkin|sign|task/i.test(url)) {
+            pending.then(function (response) {
+              try {
+                response.clone().text().then(function (text) { recordNet(url, response.status, text); }).catch(function () {});
+              } catch (e) {}
+            }).catch(function () {});
+          }
+          return pending;
+        };
+      }
+      var open = XMLHttpRequest.prototype.open, send = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        this.__allinUrl = String(url || '');
+        return open.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function () {
+        var xhr = this;
+        if (/campaign|reward|checkin|sign|task/i.test(xhr.__allinUrl || '')) {
+          xhr.addEventListener('load', function () {
+            try { recordNet(xhr.__allinUrl, xhr.status, xhr.responseText); } catch (e) {}
+          });
+        }
+        return send.apply(this, arguments);
+      };
+    } catch (e) {}
+  })();
 
   function report() {
     try {
@@ -115,6 +156,35 @@
     return '';
   }
 
+  function successMarkers() {
+    var body = bodyText();
+    return body.indexOf('签到成功') >= 0 || body.indexOf('已签到') >= 0 || body.indexOf('明日再来') >= 0 || body.indexOf('今日已领') >= 0;
+  }
+
+  async function waitSettled(timeoutMs) {
+    var deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!cardButton()) return true;
+      if (successMarkers()) return true;
+      await sleep(400);
+    }
+    return !cardButton() || successMarkers();
+  }
+
+  function describeNet() {
+    for (var i = net.length - 1; i >= 0; i--) {
+      var entry = net[i];
+      var text = entry.body || '';
+      var code = '';
+      try { var parsed = JSON.parse(text); code = String(parsed.code !== undefined ? parsed.code : (parsed.data && parsed.data.biz_error ? parsed.data.biz_error.code : '')); } catch (e) {}
+      var message = '';
+      try { var p2 = JSON.parse(text); message = String(p2.message || p2.msg || (p2.data && p2.data.biz_error && p2.data.biz_error.message) || ''); } catch (e) {}
+      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '');
+      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '');
+    }
+    return '';
+  }
+
   async function run() {
     try {
       st.stage = 'wait-page';
@@ -163,26 +233,21 @@
       st.stage = 'click';
       report();
       try { button.click(); trace('clicked daily_signin button'); } catch (e) { trace('click failed ' + e); }
-      await sleep(3500);
+      await sleep(2500);
       dismissDialogs();
-      await sleep(1500);
-      if (!cardButton()) {
-        finish({ outcome: 'claimed', message: '已点击每日签到，页面按钮已消失' });
-        return;
-      }
+      var settled = await waitSettled(9000);
+      if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
       // 按钮还在：可能弹了二次确认或首次点击未生效，再点一次并复核
       var again = cardButton();
       if (again) {
         try { again.click(); trace('second click'); } catch (e) {}
-        await sleep(3000);
+        await sleep(2500);
         dismissDialogs();
-        await sleep(1000);
+        settled = await waitSettled(9000);
+        if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
       }
-      if (!cardButton()) {
-        finish({ outcome: 'claimed', message: '已点击每日签到，页面按钮已消失' });
-        return;
-      }
-      finish({ outcome: 'failed', code: 'click_no_effect', message: '已点击签到按钮但页面状态未变化' });
+      var reason = describeNet();
+      finish({ outcome: 'failed', code: 'click_no_effect', message: '已点击签到按钮但页面状态未变化' + (reason ? '（' + reason + '）' : '') });
     } catch (error) {
       finish({ outcome: 'failed', message: String((error && error.message) || error).slice(0, 200) });
     }

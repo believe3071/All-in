@@ -165,10 +165,11 @@ final class QoderCheckin {
             answer.put("outcome", "not_checked").put("reasonCode", "daily_window_not_open")
                     .put("message", "Qoder 今日奖励实例 10:00（UTC+8）才刷新，10:05 后再查询领取；当前不会请求上一实例。");
         } else if ("daily_disabled".equals(legacy.optString("outcome"))) {
-            answer.put("outcome", "daily_disabled").put("reasonCode", "official_daily_disabled")
-                    .put("message", "官方旧每日签到接口当前停用（DISABLED），奖励活动列表也未提供可领取的每日奖励。"
+            // 旧接口停用只是背景信息；今天真正的结论是活动列表没有下发每日奖励，不把它显示成故障。
+            answer.put("outcome", "not_offered").put("reasonCode", "no_reward_campaign")
+                    .put("message", "今日奖励活动列表未下发每日奖励（每天 10:00 UTC+8 刷新，可能今日已领取或本号未投放；旧签到接口已停用）。"
                             + (proNote.isEmpty() ? "" : proNote + "。")
-                            + "此结果不代表 Qoder CN 没有签到功能，可在官方客户端核对当前账号。");
+                            + "可在官方客户端核对当前账号。");
         } else {
             // 旧签到状态 unknown/failed/auth_required：不猜、不自动尝试领取
             String legacyOutcome = legacy.optString("outcome");

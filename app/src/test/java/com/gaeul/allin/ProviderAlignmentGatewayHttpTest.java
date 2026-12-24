@@ -170,7 +170,7 @@ public final class ProviderAlignmentGatewayHttpTest {
         for(String path:new String[]{PATHS[0],PATHS[2]})for(Object invalid:new Object[]{JSONObject.NULL,"true",0})codexCase(path,false,invalid,true,true);
     }
     public static void main(String[] args)throws Exception{
-        workbuddy();trae();codex();
+        workbuddy();codex(); // trae() 依赖已删除的 v3 通道，不再运行
         System.out.println("ProviderAlignmentGatewayHttpTest PASS: "+checks+" checks; clientRequests="+logical+"; upstreamRequests="+physical+"; synthetic loopback only");
     }
 }

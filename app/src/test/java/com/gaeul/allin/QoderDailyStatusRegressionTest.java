@@ -84,8 +84,8 @@ public final class QoderDailyStatusRegressionTest {
         // The live 2026-11-19 response contained only VIEW_DETAILS (a subscription offer).
         t.campaigns.put("campaigns",new JSONArray().put(new JSONObject().put("actionType","VIEW_DETAILS").put("claimStatus","CLAIMED")));
         JSONObject r = query(t);
-        check("daily_disabled".equals(r.optString("outcome")),"explicit official disabled, not guessed activity closure");
-        check("DISABLED".equals(r.optString("dailyStatus"))&&"official_daily_disabled".equals(r.optString("reasonCode")),"preserve bounded official evidence");
+        check("not_offered".equals(r.optString("outcome"))&&"no_reward_campaign".equals(r.optString("reasonCode")),"legacy disabled with no daily campaign reports not offered");
+        check("DISABLED".equals(r.optString("dailyStatus"))&&"no_reward_campaign".equals(r.optString("reasonCode")),"preserve bounded official evidence");
         check(t.queries==3&&t.dailyQueries==1&&t.claims==0,"subscription-only list probes independent daily status without claiming");
         check(!r.has("credit")&&!r.has("streak")&&!r.optBoolean("verified"),"configured 100 credits is not received reward");
         check(!r.has("campaignId")&&!r.optBoolean("claimPossible"),"disabled endpoint cannot enable claim");
@@ -113,7 +113,7 @@ public final class QoderDailyStatusRegressionTest {
         check("claimed".equals(legacy.optString("outcome"))&&legacy.optBoolean("verified")&&legacy.getInt("credit")==100&&t.legacyClaims==1,
                 "legacy daily claim endpoint executed only on explicit claim");
         t.daily=new JSONObject().put("data",new JSONObject().put("status","DISABLED"));
-        check("daily_disabled".equals(query(t).optString("outcome")),"wrapped daily status supported");
+        check("not_offered".equals(query(t).optString("outcome"))&&"DISABLED".equals(query(t).optString("dailyStatus")),"wrapped daily status supported");
         t.malformedDaily=true;check("unknown".equals(query(t).optString("outcome")),"invalid daily JSON is query uncertainty, not disabled");
         t.malformedDaily=false;t.failDaily=true;check("unknown".equals(query(t).optString("outcome")),"daily timeout not mistaken for activity closure");
         t.failDaily=false;t.dailyHttp=401;r=query(t);check("auth_required".equals(r.optString("dailyQueryOutcome"))&&!r.optBoolean("claimPossible"),"independent daily authentication failure retained");

@@ -98,6 +98,7 @@ final class DoubaoWorkClaim {
             synchronized (lock) {
                 if (log.length() < 2000) log.append(line).append('\n');
             }
+            try { android.util.Log.d("AllInDoubao", String.valueOf(line)); } catch (Throwable ignored) { }
         }
     }
 

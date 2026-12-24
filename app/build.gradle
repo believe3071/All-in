@@ -289,8 +289,6 @@ def offlineTestMains = [
         'com.gaeul.allin.ZCodeRefusalPolicyOfflineTest',
         'com.gaeul.allin.ZCodeGiftPolicyHttpTest',
 
-        'com.gaeul.allin.TraeGatewayHttpTest',
-        'com.gaeul.allin.TraeMaxUsageGatewayHttpTest',
         'com.gaeul.allin.DoubaoWorkProtocolOfflineTest',
         'com.gaeul.allin.DoubaoWorkGatewayHttpTest',
 

@@ -24417,124 +24417,6 @@ public class GatewayServer extends NanoHTTPD {
         return errorResponseWithDetail(out.status, detail);
     }
 
-    /**
-     * Trae CN web (www.trae.cn /api/remote/v1) SOLO agent chat: create a chat
-     * session with the OpenAI messages flattened into one query, then stream the
-     * task events through the classic TraeStream decoder (see TraeWeb.EventStream).
-     * Opt-in only: config "traeWeb": true. Default is the direct llm_utils_chat path (fast; multi-account rotation handles 4011).
-     */
-    private Attempt forwardTraeWeb(RouteTarget target,JSONObject payload,boolean stream,String requested,
-                                   PrivacyMasker.Session mask,ContextGuard.Result guard) {
-        Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
-        final boolean ownsContext=REQUEST_CONTEXT.get()==null;
-        final RequestContext req=ownsContext?new RequestContext("trae-web",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
-        HttpURLConnection conn=null, events=null; TraeStream ts=null; boolean handoff=false;
-        try {
-            JSONObject account=traeControl().lease(target.account.optString("id"),req);
-            JSONObject body=TraeWeb.createBody(payload,account);
-            conn=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeWeb.ORIGIN+"/api/remote/v1/chat_sessions");
-            conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
-            conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
-            conn.setReadTimeout((int)Math.max(1,Math.min(120000,req==null?120000:req.remainingMillis())));
-            for(Map.Entry<String,String> h:TraeWeb.headers(account).entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
-            conn.setRequestProperty("Accept","application/json");
-            byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); conn.setFixedLengthStreamingMode(bytes.length);
-            if(req!=null){req.check();req.attach(conn);}
-            conn.connect();
-            if(req!=null)req.check();
-            out.sent=true;
-            try(OutputStream os=conn.getOutputStream()){os.write(bytes);}
-            int status=conn.getResponseCode();
-            String text=traeBodyText(conn,status>=400);
-            if(status<200||status>=300){ out.status=502; out.body="Trae 网页版会话创建失败（HTTP "+status+"）"; out.response=errorResponse(502,out.body); return out; }
-            JSONObject r=new JSONObject(text);
-            JSONObject d=r.optJSONObject("data");
-            String csid=d==null?"":d.optString("chat_session_id",""), mid=d==null?"":d.optString("message_id","");
-            if(r.optInt("code",-1)!=0 || csid.isEmpty() || mid.isEmpty()){ out.status=502; out.body="Trae 网页版会话创建失败"; out.response=errorResponse(502,out.body); return out; }
-            events=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeWeb.ORIGIN+"/api/remote/v1/chat_sessions/"+csid
-                    +"/events?reply_to_message_id="+java.net.URLEncoder.encode(mid,"UTF-8"));
-            events.setInstanceFollowRedirects(false); events.setRequestMethod("GET");
-            events.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
-            events.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
-            for(Map.Entry<String,String> h:TraeWeb.headers(account).entrySet()) events.setRequestProperty(h.getKey(),h.getValue());
-            events.setRequestProperty("Accept","text/event-stream");
-            if(req!=null)req.attach(events);
-            int es=events.getResponseCode();
-            if(es<200||es>=300){ out.status=502; out.body="Trae 网页版事件流连接失败（HTTP "+es+"）"; out.response=errorResponse(502,out.body); return out; }
-            InputStream in=events.getInputStream();
-            String enc=events.getContentEncoding();
-            if("gzip".equalsIgnoreCase(enc)) in=new java.util.zip.GZIPInputStream(in);
-            TraeUsage usage=new TraeUsage(U_ROW.get());
-            ts=new TraeStream(new TraeWeb.EventStream(in), payload.optJSONArray("tools"), requested, req, usage, 0, null);
-            try { ts.prime(); }
-            catch(TraeProtocol.UpstreamError rejected) { out.status=rejected.status; out.body=rejected.safeMessage+"（code "+rejected.code+"）"; out.ok=false;
-                if(out.status==429 && "4008".equals(rejected.code)) markTraeCreditLimit(out,target.account.optString("id"),true);
-                if(target.account!=null) markTraeRateLimit(out,target.account.optString("id"),rejected.code);
-                return out; }
-            usage.serve();
-            if(stream) {
-                Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(ts,requested,mask,guard,conn,false)
-                        :streamForwardResponse(ts,mask,guard,conn,out.modelRef,false);
-                final TraeStream heldStream=ts; final HttpURLConnection connRef=conn, evRef=events;
-                Runnable release=()->{try{heldStream.close();}catch(IOException ignored){}try{evRef.disconnect();}catch(Exception ignored){}try{connRef.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(connRef);if(ownsContext)req.close();};
-                if(req!=null)req.onClose(release);
-                response.setData(new OutboundStream(response.getData(),release,req));
-                response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
-            }
-            JSONObject result=ts.aggregate();
-            String text2=PrivacyMasker.unmaskText(result.toString(),mask);
-            JSONObject modified=new JSONObject(text2); JSONArray choices=modified.optJSONArray("choices");
-            JSONObject message=choices==null?null:choices.optJSONObject(0).optJSONObject("message");
-            JSONObject mw=configJson.optJSONObject("middleware");
-            if(message!=null) {String content=message.optString("content",""); String[] transformed=Middleware.applyThinkTags(content,message.optString("reasoning_content",""),mw);content=transformed[0];message.put("reasoning_content",transformed[1]);
-                if(Middleware.wordGuardEnabled(mw))content=Middleware.maskWords(content,mw); message.put("content",content);out.textOut=content;out.reasoningOut=message.optString("reasoning_content","");}
-            out.response=newFixedLengthResponse(Status.OK,"application/json; charset=UTF-8",toAnthropicBodyIfNeeded(modified.toString(),requested,false));
-            addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
-            out.ok=true;out.status=200;return out;
-        } catch(TraeProtocol.UpstreamError e) {
-            out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
-            if(target.account!=null) markTraeRateLimit(out,target.account.optString("id"),e.code);
-        } catch(Exception e) {
-            out.status=out.sent?502:400;out.localRejection=!out.sent;out.protocolFailure=out.sent;out.ok=false;
-            String m=e.getMessage(); out.body=(m==null||m.isEmpty())?"Trae 网页版请求失败":m;
-        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(events!=null)try{events.disconnect();}catch(Exception ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} if(ownsContext)req.close(); } }
-        return out;
-    }
-
-    /**
-     * Trae CN desktop agent channel: POST /api/agent/v5/generate (X-Harness: true).
-     * The same account that llm_utils_chat refuses with 4011 answers here normally.
-     * Stateless: every request rebuilds a fresh context (transcript inlined into the first
-     * user message, system prompt in raw_rules, tools as MCP capabilities). Returns null
-     * while the attempt is still safe to abandon (nothing reached the client), so the caller
-     * can fall back to llm_utils_chat.
-     */
-    private Attempt forwardTraeV5(RouteTarget target,JSONObject payload,boolean stream,String requested,
-                                  PrivacyMasker.Session mask,ContextGuard.Result guard,long v5Budget) {
-        if(target.account==null) return null;
-        { UsageLedger.Row cr=U_ROW.get(); if(cr!=null) cr.channel="v5"; }
-        final boolean ownsContext=REQUEST_CONTEXT.get()==null;
-        final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
-        // The server binds some models to one agent_type: a 1005/5900000 answer on one type may be
-        // served on another. Tested on the 37 base models: solo_agent_lite serves 28, and
-        // solo_agent_remote the 4 more that answer at all (the remaining 5 stay 1005 "plan":5).
-        java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
-        types.add(TraeV5.agentType(target.upstreamModel));
-        types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
-        // 只有 v3 排队超时才给首次出字预算（四个 agent_type 共用）：到点还没出字就放弃 v5，
-        // 回到 v3 的 queue_timeout 结果按优先度换下一个账号。4011 等其它失败不设预算——
-        // 那时 v5 兜底是唯一能成的路（常 >20s），限时会把它砍掉、全池 4011 全冷却（r33 回归）。
-        long v5Deadline=v5Budget>0?System.currentTimeMillis()+v5Budget:0L;
-        for(String type:types) {
-            long v5Left=v5Deadline>0?v5Deadline-System.currentTimeMillis():0L;
-            if(v5Deadline>0 && v5Left<=0) break;
-            Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext,v5Left);
-            if(a!=null) return a;
-        }
-        if(ownsContext) req.close();
-        return null;
-    }
-
     /** One v5 attempt with a fixed run_context.agent_type. Returns null while it is safe to abandon. */
     private static byte[] traeV5WireBody(HttpURLConnection conn,JSONObject body,boolean encrypt) throws Exception {
         String text=body.toString();
@@ -24574,12 +24456,27 @@ public class GatewayServer extends NanoHTTPD {
             out.sent=true;
             try(OutputStream os=conn.getOutputStream()){os.write(bytes);}
             int status=conn.getResponseCode();
-            if(status<200||status>=300) return null;
+            if(status<200||status>=300) {
+                String text=traeBodyText(conn,true);
+                String code="";
+                try {
+                    JSONObject err=new JSONObject(text);
+                    Object raw=err.opt("code");
+                    if(raw!=null && raw!=JSONObject.NULL) code=String.valueOf(raw).trim();
+                    if(code.isEmpty() || "0".equals(code)) {
+                        JSONObject detail=err.optJSONObject("error");
+                        if(detail!=null && detail.opt("code")!=null) code=String.valueOf(detail.opt("code")).trim();
+                    }
+                } catch(Exception ignored) { }
+                String body="Trae v5 请求失败（HTTP "+status+(code.isEmpty()?"":"，code "+code)+"）";
+                int mapped=status==429?429:(status>=400&&status<500?status:502);
+                return traeV5Fail(out,target.account.optString("id"),mapped,body,code);
+            }
             String ct=conn.getContentType(); String lower=ct==null?"":ct.toLowerCase(java.util.Locale.ROOT);
-            if(!lower.contains("text/event-stream")) return null;
+            if(!lower.contains("text/event-stream")) return traeV5Fail(out,target.account.optString("id"),502,"Trae v5 返回了非流式响应","");
             InputStream in=conn.getInputStream(); String enc=conn.getContentEncoding();
             if("gzip".equalsIgnoreCase(enc)) in=new java.util.zip.GZIPInputStream(in);
-            else if(enc!=null && !enc.isEmpty() && !"identity".equalsIgnoreCase(enc)) return null;
+            else if(enc!=null && !enc.isEmpty() && !"identity".equalsIgnoreCase(enc)) return traeV5Fail(out,target.account.optString("id"),502,"Trae v5 响应编码不支持","");
             // v5 internal tools (ExperienceRecall / ToolSearch) are not the client's tools: auto-answer
             // them with a synthetic tool result on the same context_id and keep reading (max 2 hops).
             final JSONObject contTurn=prepared.body.getJSONObject("turn");
@@ -24608,7 +24505,17 @@ public class GatewayServer extends NanoHTTPD {
             ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools),payload.optJSONArray("tools"),requested,req,usage,0,null);
             ts.firstByteBudget(firstByteBudgetMs);
             try { ts.prime(); }
-            catch(TraeProtocol.UpstreamError rejected) { return null; }
+            catch(TraeProtocol.UpstreamError rejected) {
+                return traeV5Fail(out,target.account.optString("id"),rejected.status,rejected.safeMessage+"（code "+rejected.code+"）",rejected.code);
+            }
+            // 排队超时换号：Trae 的排队是流内事件（queue_begin / request_wait_in_queue），不是失败状态。
+            long queueBudget=traeQueueWaitMs();
+            if(queueBudget>0 && req!=null) queueBudget=Math.min(queueBudget,Math.max(0L,req.remainingMillis()-1000));
+            if(queueBudget>0 && ts.queueWaiting() && !ts.awaitQueueStart(queueBudget)) {
+                recordRowFailureMeta(U_ROW.get(),"read_response_body","queue_timeout","queue_timeout");
+                Attempt queued=trav5QueueFail(out,target.account.optString("id"),queueBudget);
+                return queued;
+            }
             usage.serve();
             if(stream) {
                 Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(ts,requested,mask,guard,conn,false)
@@ -24630,225 +24537,96 @@ public class GatewayServer extends NanoHTTPD {
             addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
             out.ok=true;out.status=200;return out;
         } catch(TraeProtocol.UpstreamError e) {
-            return null;
+            return traeV5Fail(out,target.account==null?"":target.account.optString("id"),e.status,e.safeMessage+"（code "+e.code+"）",e.code);
         } catch(Exception e) {
-            return null;
+            out.transportKind=FailureLayers.transportName(e);
+            boolean preSendNetwork=!out.sent && !"other".equals(out.transportKind) && !"none".equals(out.transportKind);
+            out.ok=false; out.status=(out.sent||preSendNetwork)?502:400; out.localRejection=!out.sent && !preSendNetwork; out.protocolFailure=out.sent;
+            if(preSendNetwork) out.switchAccount=true;
+            String m=e.getMessage(); out.body=(m==null||m.isEmpty())?(preSendNetwork?"Trae 上游连接失败，请稍后重试":"Trae v5 请求失败"):m;
+            out.response=traeErrorResponse(out,new JSONArray());
+            return out;
         } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} for(HttpURLConnection c:contConns){try{c.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(c);} if(req!=null&&conn!=null)req.detach(conn); } }
     }
 
     /**
-     * Trae CN 的入口顺序：v5 优先 —— /api/agent/v5/generate 正常，v3 的 llm_utils_chat 全账号 4011。
-     * v5 返回 null（失败/不支持）时再回落老路 v3。
+     * Trae CN 唯一通道：POST /api/agent/v5/generate（X-Harness: true）。
+     * 按 agent_type 依次尝试；失败时按错误码处理：4011 记限流冷却并换号、4008/5900000 记额度耗尽并换号。
      * 注意：v5 的输入流是 TraeV5.EventStream（没重写 ready()，恒 false），
-     * 所以 v5 的 firstByte 预算必须传 0L（不做 reader.ready() 轮询），否则每次都会空等到超时。
+     * 所以 firstByte 预算必须传 0L（不做 reader.ready() 轮询），否则每次都会空等到超时。
      */
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
-        if(traeTestOrigin!=null || !configJson.optBoolean("traeV5", true)) return forwardTraeV3(target,payload,stream,requested,mask,guard);
-        Attempt v5=forwardTraeV5(target,payload,stream,requested,mask,guard,0L);
-        if(v5!=null) return v5;
-        return forwardTraeV3(target,payload,stream,requested,mask,guard);
-    }
-
-    private Attempt forwardTraeV3(RouteTarget target,JSONObject payload,boolean stream,String requested,
-                                PrivacyMasker.Session mask,ContextGuard.Result guard) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
-        { UsageLedger.Row cr=U_ROW.get(); if(cr!=null) cr.channel="v3"; }
+        if(target.account==null) { out.status=400; out.body="Trae account missing"; out.response=errorResponse(400,out.body); return out; }
+        { UsageLedger.Row cr=U_ROW.get(); if(cr!=null) cr.channel="v5"; }
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
-        final RequestContext req=ownsContext?new RequestContext("trae-probe",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get(); TraeCall call=null; boolean handoff=false;
+        final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
+        String selectedAccount=target.account.optString("id");
         JSONArray rejections=new JSONArray();
         try {
-            if(target.account==null) throw new IOException("account missing");
-            if(traeTestOrigin==null && configJson.optBoolean("traeWeb", false)) {
-                Attempt web=forwardTraeWeb(target,payload,stream,requested,mask,guard);
-                if(web!=null) return web;
-            }
-            String selectedAccount=target.account.optString("id");
             Long rateUntil=traeRateUntil().get(selectedAccount);
             if(rateUntil!=null && rateUntil>System.currentTimeMillis()) {
-                out.status=429;out.switchAccount=true;out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";out.response=errorResponse(429,out.body);out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));return out;
-            }
-            markTraeCreditLimit(out,selectedAccount,false);
-            if(out.traeCreditReset>0) {
-                out.localRejection=true;
-                out.response=traeErrorResponse(out,rejections);
-                out.response.addHeader("Retry-After",out.retryAfter);
+                out.status=429; out.switchAccount=true; out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";
+                out.response=errorResponse(429,out.body);
+                out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));
                 return out;
             }
-            JSONObject account=traeControl().lease(selectedAccount,req);
-            JSONObject all=account.optJSONObject("modelMeta"); JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
-            if(meta==null) {
-                out.status=409; out.localRejection=true;
-                out.body="Trae 当前账号缺少该模型的目录信息，请先同步模型并检查账号权限";
-                out.response=errorResponse(409,out.body);return out;
+            Attempt credit=new Attempt(); credit.providerId=target.providerId; credit.modelRef=target.providerId+"/"+target.upstreamModel;
+            markTraeCreditLimit(credit,selectedAccount,false);
+            if(credit.traeCreditReset>0) {
+                credit.localRejection=true;
+                credit.response=traeErrorResponse(credit,rejections);
+                credit.response.addHeader("Retry-After",credit.retryAfter);
+                return credit;
             }
-            String sid=traeSessionId(account.optString("id"),U_SESSION.get(),payload);
-            if(payload.has("metadata")) { if(!(payload.opt("metadata") instanceof JSONObject))throw new IOException("invalid local metadata");payload.remove("metadata"); }
-            if(payload.has("stream_options")) {JSONObject options=payload.optJSONObject("stream_options");if(options==null || (options.has("include_usage") && !options.isNull("include_usage") && !(options.opt("include_usage") instanceof Boolean)))throw new IOException("unsupported stream options");payload.remove("stream_options");}
-            JSONObject nativeRequest=NATIVE_REQUEST.get();
-            if (nativeRequest!=null) TraeResponseFormat.projectMessagesFormat(nativeRequest,payload);
-            TraeResponseFormat format=TraeResponseFormat.from(payload);
-            JSONObject middleware=configJson.optJSONObject("middleware");
-            JSONArray levels=meta.optJSONArray("levels");
-            List<String> functions=traeFunctions(meta.optString("function"),account.optString("id"));
-            TraeSettlement.Turn settlement=traeTestOrigin==null
-                    ?traeSettlements().begin(selectedAccount+":"+account.optString("generation")+":"+sid):null;
-            if(settlement!=null)req.onClose(settlement::close);
-            int bestRejectedPriority=-1, bestRejectedStatus=0; String bestRejectedBody=null;
-            boolean traeSignInRenewed=false;
-            boolean traeChatDevice=false;
-            int traeSoftRetries=0;
-            for(int i=0;i<functions.size();i++) {
-                String function=functions.get(i);
-                // A cancelled or expired request sends no further candidate.
-                if(i>0) req.check();
-                final JSONObject activeTraeAccount=traeChatDevice?TraeAuth.chatDevice(account):account;
-                if (i == 0) traeRateHistory(selectedAccount).asked(System.currentTimeMillis());
-                call=traeSend(target,payload,activeTraeAccount,meta,sid,levels,function,requested,req,out,
-                        format==null?null:format.output(mask,middleware),settlement==null?null:
-                            usage->settlement.settle(usage,req,budget->TraeAuth.sessionSettlement(activeTraeAccount,sid,req,budget)));
-                int rejectionPriority = -1;
-                if (call.error!=null || call.stream==null) {
-                    String code=call.error==null?call.code:call.error.code;
-                    int rStatus=call.error!=null?call.error.status:call.status;
-                    if (rStatus==401 && !traeSignInRenewed
-                            && (traeTestOrigin==null || TraeAuth.hasFixtureBase())
-                            && !activeTraeAccount.optString("refresh","").trim().isEmpty()
-                            && req.mayContinueAfterRejection()) {
-                        traeSignInRenewed=true;
-                        try {
-                            JSONObject renewed=traeControl().lease(selectedAccount,req,true,activeTraeAccount.optString("token",""));
-                            if (renewed!=null && !renewed.optString("token","").isEmpty()
-                                    && !renewed.optString("token","").equals(activeTraeAccount.optString("token",""))) {
-                                traeRelease(call,req,true); call=null;
-                                account=renewed; target.account=renewed; target.apiKey=renewed.optString("token","");
-                                rejections=new JSONArray(); bestRejectedPriority=-1; bestRejectedStatus=0; bestRejectedBody=null;
-                                i=-1;
-                                continue;
-                            }
-                        } catch (Exception ignored) { }
-                    }
-                    // Trae CN 对旧 16/32 设备常回 4011；按官方插件做法，用 15/64 派生设备重试一次。
-                    if (!traeChatDevice && call.error!=null && "4011".equals(call.error.code)
-                            && TraeAuth.legacyDevice(activeTraeAccount) && req.mayContinueAfterRejection()) {
-                        traeChatDevice=true; traeRelease(call,req,true); call=null; i--; continue;
-                    }
-                    // 社区实测 4011 常是短抖动（4–8 秒自愈）：同账号同 function 先退避重试 2 次
-                    // （1.5s / 3s）；成功后 traeRateHistory.answered()，不进冷却、不换号。
-                    if ("4011".equals(code) && traeSoftRetries < 2 && traeMayTryNext(req)) {
-                        traeSoftRetries++;
-                        traeRelease(call, req, true); call = null;
-                        if (req != null) req.awaitMillis(traeSoftRetries == 1 ? 1500L : 3000L);
-                        i--;
-                        continue;
-                    }
-                    JSONObject rejection=new JSONObject().put("http_status",call.upstreamHttp);
-                    // Catalog values come from upstream. Only the fixed function names are public diagnostics.
-                    for (String known : TRAE_FUNCTIONS) {
-                        if (known.equals(function)) { rejection.put("function", known); break; }
-                    }
-                    if (code!=null && code.matches("[0-9]{1,32}")) rejection.put("code",code);
-                    rejections.put(rejection);
-                    String rPlan=call.error!=null?call.error.plan:(call.plan==null?"":call.plan);
-                    String rBody=call.error!=null?(call.error.safeMessage+"（code "+call.error.code+"）"):call.body;
-                    rejectionPriority=rStatus==401?4:(rStatus==403 && !rPlan.isEmpty())?3:rStatus==429?2:("4001".equals(code)||"4023".equals(code))?0:1;
-                    if(rejectionPriority>bestRejectedPriority){bestRejectedPriority=rejectionPriority;bestRejectedStatus=rStatus;bestRejectedBody=rBody;}
-                }
-                boolean more=i+1<functions.size();
-                if(call.retry && more) { traeRelease(call,req,true); call=null; continue; }
-                if (rejectionPriority >= 0 && bestRejectedPriority > rejectionPriority) {
-                    out.status=bestRejectedStatus; out.body=bestRejectedBody;
-                    out.response=traeErrorResponse(out,rejections); return out;
-                }
-                if(call.error!=null) throw call.error;
-                if(call.stream==null) {
-                    out.status=call.status; out.body=call.body;
-                    if(out.status==429 && "4008".equals(call.code)) markTraeCreditLimit(out,selectedAccount,true);
-                    markTraeRateLimit(out, selectedAccount, call.code);
-                    out.response=traeErrorResponse(out,rejections);
-                    if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);
-                    return out;
-                }
-                // 排队超时换号：Trae 的排队是流内事件（queue_begin/request_wait_in_queue），不是失败状态。
-                // 排队期间还没给客户端发过任何正文，正好在交付前判断；超时就按优先度换下一个账号。
-                long queueBudget = traeQueueWaitMs();
-                if (queueBudget > 0 && req != null) queueBudget = Math.min(queueBudget, Math.max(0L, req.remainingMillis() - 1000));
-                boolean queueExpired = call.queueTimeout || (queueBudget > 0 && call.stream.queueWaiting() && !call.stream.awaitQueueStart(queueBudget));
-                if (queueExpired) {
-                    recordRowFailureMeta(U_ROW.get(), "read_response_body", "queue_timeout", "queue_timeout");
-                    traeRelease(call, req, true); call = null;
-                    out.status = 429; out.switchAccount = true; out.retryAfter = "1"; out.queueTimeout = true;
-                    out.body = "Trae 排队超过 " + ((queueBudget > 0 ? queueBudget : traeQueueWaitMs()) / 1000) + " 秒，按优先度换下一个账号";
-                    out.response = traeErrorResponse(out, rejections);
-                    out.response.addHeader("Retry-After", out.retryAfter);
-                    return out;
-                }
-                traeRateHistory(selectedAccount).answered();
-                call.usage.serve();
-                traeServedFunction().put(account.optString("id"),function);
-                // Trae reasoning cannot be signed as native Anthropic thinking. Never emit
-                // blocks that the client cannot replay on the same Messages route.
-                if(stream) {
-                    Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(call.stream,requested,mask,guard,call.conn,false):streamForwardResponse(call.stream,mask,guard,call.conn,out.modelRef,format!=null);
-                    final OutboundLimiter.Ticket held=call.ticket; final HttpURLConnection connection=call.conn;
-                    Runnable release=()->{held.close();if(req!=null)req.detach(connection);connection.disconnect();if(ownsContext)req.close();};
-                    if(req!=null)req.onClose(release);
-                    response.setData(new OutboundStream(response.getData(),release,req));
-                    call.addWarnings(response);
-                    response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
-                }
-                JSONObject result=call.stream.aggregate();
-                String text=PrivacyMasker.unmaskText(result.toString(),mask);
-                // The shared middleware handles response strings in both plain and streaming paths.
-                JSONObject modified=new JSONObject(text); JSONArray choices=modified.optJSONArray("choices");
-                JSONObject message=choices==null?null:choices.optJSONObject(0).optJSONObject("message");
-                JSONObject mw=configJson.optJSONObject("middleware");
-                if(message!=null && format==null) {String content=message.optString("content",""); String[] transformed=Middleware.applyThinkTags(content,message.optString("reasoning_content",""),mw);content=transformed[0];message.put("reasoning_content",transformed[1]);
-                    if(Middleware.wordGuardEnabled(mw))content=Middleware.maskWords(content,mw); message.put("content",content);out.textOut=content;out.reasoningOut=message.optString("reasoning_content","");}
-                out.affinitySemanticComplete=affinitySemanticComplete(modified.toString(),"openai");
-                out.response=newFixedLengthResponse(Status.OK,"application/json; charset=UTF-8",toAnthropicBodyIfNeeded(modified.toString(),requested,false));
-                addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
-                call.addWarnings(out.response);
-                out.ok=true;out.status=200;return out;
+            java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
+            types.add(TraeV5.agentType(target.upstreamModel));
+            types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
+            Attempt last=null;
+            for(String type:types) {
+                if(req!=null) req.check();
+                Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext,0L);
+                if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); return a; }
+                if(a!=null) last=a;
             }
-            throw new IOException("no Trae function candidate");
-        } catch(TraeResponseFormat.InvalidOutput invalid) {
-            recordRowFailureMeta(U_ROW.get(), "read_response_body", "protocol");
-            out.status=502;out.body=invalid.getMessage();out.ok=false;out.protocolFailure=true;out.stopFallback=true;
-        } catch(TraeProtocol.UpstreamError e) {
-            recordCallReply(U_ROW.get(), e.status, null, null);
-            recordRowFailureMeta(U_ROW.get(), "read_response_body", "http_rejection");
-            UsageLedger.Row trRow = U_ROW.get();
-            if (trRow != null && e.code != null && !e.code.isEmpty()) trRow.upstreamErrorCode = e.code;
-            out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
-            if (target.account != null && out.status==429 && "4008".equals(e.code))
-                markTraeCreditLimit(out,target.account.optString("id"),true);
-            if (target.account != null) markTraeRateLimit(out, target.account.optString("id"), e.code);
-        } catch(OutboundRejected e) {
-            recordRowFailureMeta(U_ROW.get(), "outbound_admission", "local_rejection");
-            out.localRejection=!out.sent;out.status=e.status;out.body="Trae outbound admission rejected";
+            if(last==null) {
+                out.status=502; out.body="Trae v5 未返回可用结果"; out.ok=false;
+                out.response=errorResponse(502,out.body); return out;
+            }
+            return last;
         } catch(Exception e) {
-            out.transportKind = FailureLayers.transportName(e);
-            boolean preSendNetwork = !out.sent && !"other".equals(out.transportKind) && !"none".equals(out.transportKind);
-            out.status=(out.sent || preSendNetwork)?502:400;out.localRejection=!out.sent && !preSendNetwork;out.protocolFailure=out.sent;
-            String phase = out.sent ? "read_response_body" : preSendNetwork ? "open_connection" : "request_preparation";
-            recordRowFailureMeta(U_ROW.get(), phase, out.transportKind);
-            UsageLedger.Row trErrRow = U_ROW.get();
-            String exMsg = e.getMessage();
-            String safeExMsg = exMsg == null ? "" : scrubDiagnosticText(exMsg, trErrRow == null ? null : trErrRow.activeSecrets).replaceAll("[\\r\\n]+", " ");
-            if (safeExMsg.length() > 120) safeExMsg = safeExMsg.substring(0, 120);
-            emitDiagnosticLog(true, "trae_forward_error reqId=" + (trErrRow == null || trErrRow.requestId == null ? "" : trErrRow.requestId)
-                    + " sent=" + out.sent + " phase=" + phase + " transport=" + out.transportKind + " ex=" + e.getClass().getSimpleName() + " msg=" + safeExMsg);
-            String detail=e.getMessage();
-            // Adapter validation messages are generated locally. Do not echo request values or upstream text.
-            if(!out.sent && !preSendNetwork && detail!=null && detail.startsWith("Trae protocol:")) {
-                String safeDetail = detail.replaceAll("[^A-Za-z0-9 _.,:()\\[\\]/-]", "?");
-                out.body="Trae 本地请求校验失败："+safeDetail.substring(0,Math.min(180,safeDetail.length()));
+            out.status=502; out.body="Trae v5 请求失败"; out.ok=false;
+            out.response=errorResponse(502,out.body); return out;
+        } finally { if(ownsContext) req.close(); }
+    }
+
+    private Attempt trav5QueueFail(Attempt out,String accountId,long queueBudget) {
+        out.ok=false; out.status=429; out.switchAccount=true; out.queueTimeout=true; out.retryAfter="1";
+        out.body="Trae 排队超过 "+(queueBudget/1000)+" 秒，按优先度换下一个账号";
+        out.response=traeErrorResponse(out,new JSONArray());
+        out.response.addHeader("Retry-After",out.retryAfter);
+        return out;
+    }
+
+    /** v5 失败时把错误码映射成 429 换号（4011 限流 / 4008、5900000 额度耗尽）。 */
+    private Attempt traeV5Fail(Attempt out,String accountId,int status,String body,String code) {
+        out.ok=false; out.status=status; out.body=body;
+        if("4011".equals(code)) {
+            out.status=429; out.body="Trae 上游限流（code 4011），按优先度换下一个账号";
+            markTraeRateLimit(out,accountId,code);
+        } else if("4008".equals(code) || "5900000".equals(code)) {
+            markTraeCreditLimit(out,accountId,true);
+            if(out.traeCreditReset==0) {
+                out.status=429; out.switchAccount=true;
+                out.body="Trae 当前账号额度不足（code "+code+"），按优先度换下一个账号";
             }
-            else if(preSendNetwork)out.body="Trae 上游连接失败，请稍后重试";
-            else out.body=out.sent?"Trae response incomplete or execution outcome unknown; request was not replayed":"Trae request unsupported or account unavailable; synchronize models or sign in again";
-        } finally {if(!handoff){traeRelease(call,req,true);if(ownsContext)req.close();}}
-        out.response=traeErrorResponse(out,rejections);if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);return out;
+        } else if(status==401 || status==402 || status==403 || status==429 || status>=500) {
+            // 保留原有的报错自动换号：鉴权/额度/限流/上游 5xx 都按优先度换下一个账号。
+            out.switchAccount=true;
+        }
+        out.response=traeErrorResponse(out,new JSONArray());
+        return out;
     }
 
     private CatPawAuth.CatalogConnectionFactory catPawCatalogForTests;
