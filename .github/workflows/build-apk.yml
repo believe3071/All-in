@@ -38,6 +38,7 @@ jobs:
             :app:offlineTest_WorkBuddyCheckinRegressionTest \
             :app:offlineTest_CheckinCenterRegressionTest \
             :app:offlineTest_CheckinGatewayRegressionTest \
+            :app:offlineTest_AccountDemoteAndDeviceTokenOfflineTest \
             --no-daemon
 
       - name: Bump version for this build

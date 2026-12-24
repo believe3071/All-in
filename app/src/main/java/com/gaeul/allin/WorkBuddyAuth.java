@@ -343,6 +343,7 @@ final class WorkBuddyAuth {
         headers.put("X-Client-Version",WorkBuddyPolicy.app(ai));
         headers.put("X-Client-Platform",WorkBuddyPolicy.CLIENT_PLATFORM);
         headers.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) headers.put("X-Device-Token",dev); }
         String enterprise=WorkBuddyLogin.enterpriseValue(account);
         if(!enterprise.isEmpty()){headers.put("X-Enterprise-Id",enterprise);headers.put("X-Tenant-Id",enterprise);}
         String trace=UUID.randomUUID().toString().replace("-",""),span=trace.substring(0,16);

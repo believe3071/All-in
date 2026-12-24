@@ -2902,6 +2902,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(before!=null && refreshedCandidate!=null && WorkBuddyAuth.tokensChanged(before,refreshedCandidate))
                     trace.add(refreshValueRotated(provider,value,refreshedCandidate.optString("refresh","")) ?
                             WorkBuddyRenewalLog.Event.ROTATED:WorkBuddyRenewalLog.Event.UPDATED,refreshedCandidate,null);
+                clearAccountDemote(provider,refreshCandidateId(account,id));
                 if (workBuddyRecoveryProbe) clearWorkBuddyUnknownProbe(provider, value);
                 return refreshedCandidate;
             } catch (TokenMaintenance.Deferred deferred) {
@@ -2927,6 +2928,9 @@ public class GatewayServer extends NanoHTTPD {
                     // 上游明确撤销授权（国内版普通 401 单独退避）：立即升级为永久 SPENT(s)，不再浪费恢复试探
                     markWorkBuddyUnknownProbeExhausted(provider, value);
                     noteSpentRefreshFence(provider, value);
+                    // refresh 被吊销（12153）不会自愈：长封到次日，不等 15 分钟降级到期
+                    demoteAccount(provider,refreshCandidateId(account,id),
+                            System.currentTimeMillis()+ACCOUNT_REVOKED_DEMOTE_MS);
                 } else if (failure.transientEdgeRefusal) {
                     // 边缘明确瞬时拒收：释放新预登记；若是恢复试探也不消耗试探配额
                     releaseReservedRefreshFence(reservation);
@@ -17667,6 +17671,13 @@ public class GatewayServer extends NanoHTTPD {
                         continue;
                     }
                     if(candidate.account!=null && !AccountGenerations.enabled(candidate.account)) {it.remove();continue;}
+                    if(candidate.account!=null) {
+                        long demoteWait=accountDemoteRemaining(candidate);
+                        if(demoteWait>0) {
+                            cooled=true; earliest=Math.min(earliest,quotaCheckAt+demoteWait);
+                            it.remove(); continue;
+                        }
+                    }
                     if (isAntigravityTosDisabled(candidate, quotaCheckAt)) {
                         skippedAntigravityDisabled = true;
                         if (disabledAntigravityTarget == null) disabledAntigravityTarget = candidate;
@@ -18020,6 +18031,19 @@ public class GatewayServer extends NanoHTTPD {
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
                         rememberAccountRefusal(target,last);
+                    // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx / 无码 429 若只做本次
+                    // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
+                    // 已有明确业务码的（4011/4008/5900000/4001）仍走各自专门冷却。
+                    if(!last.ok && last.sent && accountSwitchAllowed(last)
+                            && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
+                            && (last.status==401 || last.status==402 || last.status==403
+                                || last.status==429 || last.status>=500)) {
+                        String failureBody=last.body==null?"":last.body;
+                        boolean typedCode=failureBody.contains("code 4011")||failureBody.contains("code 4008")
+                                ||failureBody.contains("code 5900000")||failureBody.contains("code 4001");
+                        if(!typedCode) demoteAccount(target.providerId,target.account.optString("id"),
+                                System.currentTimeMillis()+ACCOUNT_DEMOTE_MS);
+                    }
                     if (last.ok) {
                         success = true;
                         if(request!=null && last.affinitySemanticComplete) request.affinitySemantic.set(true);
@@ -19360,6 +19384,44 @@ public class GatewayServer extends NanoHTTPD {
     private static final long REST_QUOTA_MS = 60L * 1000L;
     /** 其它失败（5xx/网络/403/404/408）：短暂回避 */
     private static final long REST_FAIL_MS = 30L * 1000L;
+
+    /** 账号级故障后的降级保持：无码 401/5xx 也记，避免下一请求按优先度重新撞回坏号。 */
+    private static final long ACCOUNT_DEMOTE_MS = 15L * 60L * 1000L;
+    /** refresh 吊销（12153）不会自愈，长封到次日，只能重登恢复。 */
+    private static final long ACCOUNT_REVOKED_DEMOTE_MS = 24L * 60L * 60L * 1000L;
+    private java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil;
+    private synchronized java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil() {
+        if (accountDemoteUntil == null) accountDemoteUntil = new java.util.concurrent.ConcurrentHashMap<>();
+        return accountDemoteUntil;
+    }
+    private static String accountDemoteKey(String provider, String accountId) {
+        return (provider == null ? "" : provider) + ":" + (accountId == null ? "" : accountId);
+    }
+    private static String refreshCandidateId(JSONObject account, String storedIdentity) {
+        String id = account == null ? "" : account.optString("id", "").trim();
+        if (id.isEmpty() && storedIdentity != null && storedIdentity.startsWith("id:"))
+            id = storedIdentity.substring(3);
+        return id;
+    }
+    private void demoteAccount(String provider, String accountId, long until) {
+        if (accountId == null || accountId.isEmpty()) return;
+        accountDemoteUntil().merge(accountDemoteKey(provider, accountId), until, Math::max);
+    }
+    private void clearAccountDemote(String provider, String accountId) {
+        if (accountId == null || accountId.isEmpty()) return;
+        accountDemoteUntil().remove(accountDemoteKey(provider, accountId));
+    }
+    private long accountDemoteRemaining(RouteTarget target) {
+        if (target == null || target.account == null) return 0;
+        String id = target.account.optString("id", "");
+        if (id.isEmpty()) return 0;
+        String key = accountDemoteKey(target.providerId, id);
+        Long until = accountDemoteUntil().get(key);
+        if (until == null) return 0;
+        long left = until - System.currentTimeMillis();
+        if (left <= 0) { accountDemoteUntil().remove(key, until); return 0; }
+        return left;
+    }
 
     private static String exceptionMessageChain(Throwable e) {
         if (e == null) return "";
@@ -24587,7 +24649,7 @@ public class GatewayServer extends NanoHTTPD {
             for(String type:types) {
                 if(req!=null) req.check();
                 Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext,0L);
-                if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); return a; }
+                if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); clearAccountDemote("trae-cn",selectedAccount); return a; }
                 if(a!=null) last=a;
                 // 账号级失败（额度耗尽/限流/鉴权被拒）：同一账号不再换 agent_type 重试，直接交给调度器换下一个号。
                 if(a!=null && a.accountExhausted) return a;

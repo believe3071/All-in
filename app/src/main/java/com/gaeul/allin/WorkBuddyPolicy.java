@@ -26,9 +26,16 @@ public final class WorkBuddyPolicy {
     static final String STAINLESS_OS="MacOS";
     static final String STAINLESS_ARCH="arm64";
     static final String STAINLESS_RUNTIME_VERSION="v22.21.1";
-    static final String CN_CHECKIN_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/"+CN_APP+" Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
-    static final String AI_ELECTRON_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
+    static final String CN_CHECKIN_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/"+CN_APP+" Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
+    static final String AI_ELECTRON_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
     static String app(boolean ai) { return ai ? AI_APP : CN_APP; }
+    /** 国内版 Turing Shield 设备风控头：一设备一账号一值，有则注入、无则降级，海外版不产该头。 */
+    static String deviceToken(JSONObject account) {
+        if (account == null) return "";
+        String token = account.optString("deviceToken", "").trim();
+        if (token.isEmpty()) token = account.optString("device_token", "").trim();
+        return token.length() >= 32 && token.length() <= 4096 && safe(token) ? token : "";
+    }
     static String agent(boolean ai) {
         return "WorkBuddy/"+app(ai)+" "+(ai?"workbuddy-ai":"WorkBuddy")+"/"+app(ai)+" CLI/"+(ai?AI_CLI:CN_CLI);
     }
@@ -89,6 +96,7 @@ public final class WorkBuddyPolicy {
         out.put("X-Client-Version",app(ai));
         out.put("X-Client-Platform",CLIENT_PLATFORM);
         out.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) out.put("X-Device-Token",dev); }
         return out;
     }
 
@@ -214,6 +222,7 @@ public final class WorkBuddyPolicy {
         h.put("X-Client-Version", app(ai));
         h.put("X-Client-Platform", CLIENT_PLATFORM);
         h.put("X-Client-Product", ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) h.put("X-Device-Token",dev); }
         h.put("X-Requested-With", "XMLHttpRequest");
         h.put("X-Product", "SaaS");
         h.put("X-IDE-Type", "WorkBuddy");
@@ -233,7 +242,7 @@ public final class WorkBuddyPolicy {
         h.put("X-Stainless-Timeout", "1200");
         h.put("X-Stainless-Lang", "js");
         h.put("X-Stainless-Package-Version", imageRoute ? "6.25.0" : "7.39.0");
-        h.put("X-Stainless-OS", "Linux");
+        h.put("X-Stainless-OS", STAINLESS_OS);
         h.put("X-Stainless-Arch", "arm64");
         h.put("X-Stainless-Runtime", "node");
         h.put("X-Stainless-Runtime-Version", STAINLESS_RUNTIME_VERSION);

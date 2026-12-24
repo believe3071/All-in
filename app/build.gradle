@@ -134,6 +134,7 @@ def offlineTestMains = [
         'fi.iki.elonen.AllInRawBodyDeadlineTest',
         'com.gaeul.allin.MultiAccountGatewayOfflineTest',
         'com.gaeul.allin.WorkBuddyMultiAccountRegressionTest',
+        'com.gaeul.allin.AccountDemoteAndDeviceTokenOfflineTest',
         'com.gaeul.allin.AntigravityClientOfflineTest',
         'com.gaeul.allin.AccountOpsGatewayOfflineTest',
         'com.gaeul.allin.GatewayAccessCatalogOfflineTest',
