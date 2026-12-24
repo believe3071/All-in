@@ -7,9 +7,12 @@ import android.graphics.PixelFormat;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -153,6 +156,7 @@ final class DoubaoWorkClaim {
                 });
 
                 long deadline = System.currentTimeMillis() + TOTAL_TIMEOUT_MS;
+                long handledTap = 0;
                 while (System.currentTimeMillis() < deadline) {
                     String json = bridge.state;
                     if (json != null && !json.isEmpty()) {
@@ -160,6 +164,14 @@ final class DoubaoWorkClaim {
                             JSONObject state = new JSONObject(json);
                             JSONObject result = state.optJSONObject("result");
                             if (result != null) return sanitize(result);
+                            JSONObject tap = state.optJSONObject("tap");
+                            if (tap != null) {
+                                long id = tap.optLong("id", 0);
+                                if (id > handledTap) {
+                                    handledTap = id;
+                                    performTap(tap, id);
+                                }
+                            }
                         } catch (Throwable ignored) { }
                     }
                     if (failed) break;
@@ -301,6 +313,37 @@ final class DoubaoWorkClaim {
                 error = "WebView 不可用";
                 return false;
             }
+        }
+
+        /** 页面点击无效时，用真实触摸事件（isTrusted）在按钮坐标点一下。 */
+        private void performTap(JSONObject tap, long id) {
+            final float dpr = (float) tap.optDouble("dpr", 1);
+            if (!(dpr > 0) || dpr > 8) return;
+            final float x = (float) (tap.optDouble("x", 0) * dpr);
+            final float y = (float) (tap.optDouble("y", 0) * dpr);
+            if (!(x > 0) || !(y > 0)) return;
+            final boolean[] ok = {false};
+            postAndWait(new Runnable() {
+                @Override public void run() {
+                    WebView view = webView;
+                    if (view == null) return;
+                    long down = SystemClock.uptimeMillis();
+                    MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
+                    MotionEvent release = MotionEvent.obtain(down, down + 80, MotionEvent.ACTION_UP, x, y, 0);
+                    try { press.setSource(InputDevice.SOURCE_TOUCHSCREEN); release.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
+                    try {
+                        ok[0] = view.dispatchTouchEvent(press);
+                        view.dispatchTouchEvent(release);
+                    } catch (Throwable ignored) { } finally { press.recycle(); release.recycle(); }
+                }
+            });
+            postAndWait(new Runnable() {
+                @Override public void run() {
+                    WebView view = webView;
+                    if (view == null) return;
+                    try { view.evaluateJavascript("window.__allinDoubaoAck && window.__allinDoubaoAck(" + id + ");", null); } catch (Throwable ignored) { }
+                }
+            });
         }
 
         private void cleanup() {

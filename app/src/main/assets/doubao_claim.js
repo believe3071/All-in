@@ -15,11 +15,11 @@
   var CLIENT_ONLY_MARK = '仅支持在豆包电脑版';
   var DIALOG_BUTTONS = ['知道了', '我知道了', '确定', '好的', '关闭'];
 
-  var st = { stage: 'boot', outcome: null, result: null, message: '' };
+  var st = { stage: 'boot', outcome: null, result: null, message: '', tap: null, tapSeq: 0, tapAck: 0 };
   var net = [];
-  function recordNet(url, status, text) {
+  function recordNet(url, status, text, requestBody) {
     try {
-      if (net.length < 20) net.push({ url: String(url || '').slice(0, 180), status: status, body: String(text || '').slice(0, 260) });
+      if (net.length < 20) net.push({ url: String(url || '').slice(0, 180), status: status, body: String(text || '').slice(0, 260), req: String(requestBody || '').slice(0, 300) });
     } catch (e) {}
   }
   (function hook() {
@@ -30,11 +30,13 @@
           var args = arguments;
           var url = '';
           try { url = String((args[0] && args[0].url) || args[0] || ''); } catch (e) {}
+          var reqBody = '';
+          try { reqBody = (args[1] && args[1].body) ? String(args[1].body) : ''; } catch (e) {}
           var pending = originalFetch.apply(this, args);
           if (/campaign|reward|checkin|sign|task/i.test(url)) {
             pending.then(function (response) {
               try {
-                response.clone().text().then(function (text) { recordNet(url, response.status, text); }).catch(function () {});
+                response.clone().text().then(function (text) { recordNet(url, response.status, text, reqBody); }).catch(function () {});
               } catch (e) {}
             }).catch(function () {});
           }
@@ -49,8 +51,9 @@
       XMLHttpRequest.prototype.send = function () {
         var xhr = this;
         if (/campaign|reward|checkin|sign|task/i.test(xhr.__allinUrl || '')) {
+          var body = arguments.length ? arguments[0] : '';
           xhr.addEventListener('load', function () {
-            try { recordNet(xhr.__allinUrl, xhr.status, xhr.responseText); } catch (e) {}
+            try { recordNet(xhr.__allinUrl, xhr.status, xhr.responseText, body); } catch (e) {}
           });
         }
         return send.apply(this, arguments);
@@ -171,6 +174,22 @@
     return !cardButton() || successMarkers();
   }
 
+  function requestHostTap(element) {
+    try {
+      var rect = element.getBoundingClientRect();
+      var id = ++st.tapSeq;
+      st.tap = { id: id, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, dpr: window.devicePixelRatio || 1 };
+      report();
+      return new Promise(function (resolve) {
+        var deadline = Date.now() + 4000;
+        var timer = setInterval(function () {
+          if (st.tapAck >= id) { clearInterval(timer); st.tap = null; resolve(true); }
+          else if (Date.now() > deadline) { clearInterval(timer); st.tap = null; resolve(false); }
+        }, 60);
+      });
+    } catch (e) { return Promise.resolve(false); }
+  }
+
   function describeNet() {
     for (var i = net.length - 1; i >= 0; i--) {
       var entry = net[i];
@@ -181,8 +200,10 @@
       try { var p2 = JSON.parse(text); message = String(p2.message || p2.msg || (p2.data && p2.data.biz_error && p2.data.biz_error.message) || ''); } catch (e) {}
       var path = '';
       try { path = new URL(entry.url, location.href).pathname; } catch (e) { path = entry.url; }
-      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
-      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
+      var hasBiz = (entry.req || '').indexOf('biz_params') >= 0 || (entry.req || '').indexOf('AgwCommonParam') >= 0;
+      var tail = hasBiz ? '' : ' 无biz_params';
+      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path + tail;
+      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path + tail;
     }
     return '';
   }
@@ -255,6 +276,19 @@
         settled = await waitSettled(9000);
         if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
       }
+      // 页面可能只认真实触摸（isTrusted）：交给宿主用 MotionEvent 在按钮位置点一下。
+      var third = cardButton();
+      if (third) {
+        trace('requesting host tap');
+        var tapped = await requestHostTap(third);
+        trace('host tap ' + tapped);
+        if (tapped) {
+          await sleep(2500);
+          dismissDialogs();
+          settled = await waitSettled(9000);
+          if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
+        }
+      }
       var reason = describeNet();
       finish({ outcome: 'failed', code: 'click_no_effect', message: '已点击签到按钮但页面状态未变化' + (reason ? '（' + reason + '）' : '') });
     } catch (error) {
@@ -263,4 +297,5 @@
   }
 
   window.__allinDoubaoStart = function () { run(); };
+  window.__allinDoubaoAck = function (id) { if (id && id > st.tapAck) st.tapAck = id; };
 })();
