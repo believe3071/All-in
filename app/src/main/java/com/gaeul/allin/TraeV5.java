@@ -168,6 +168,24 @@ public final class TraeV5 {
         return tm;
     }
 
+    // TraeProtocol.Decoder reserves these literal strings for tool syntax even inside quoted prose,
+    // and fails the stream on malformed or truncated ones. A multi-turn transcript inlines the whole
+    // conversation into one user message, so escape them before an upstream echo can be misparsed.
+    private static final String[] TRANSCRIPT_TOOL_MARKERS = {
+        "<tool_call", "<toolcall", "</tool_call", "</toolcall",
+        "<function_calls", "</function_calls", "<antml:function_calls", "</antml:function_calls",
+        "<invoke", "<antml:invoke", "</antml:invoke", "<function=",
+        "<｜DSML｜", "<|DSML|", "</｜DSML｜", "</|DSML|"
+    };
+    static String safeTranscriptText(String s) {
+        if (s == null || s.isEmpty()) return s;
+        String out = s;
+        for (String m : TRANSCRIPT_TOOL_MARKERS) {
+            if (out.contains(m)) out = out.replace(m, "&lt;" + m.substring(1));
+        }
+        return out;
+    }
+
     static String transcript(List<JSONObject> turns) {
         StringBuilder sb = new StringBuilder();
         for (JSONObject m : turns) {
@@ -175,7 +193,7 @@ public final class TraeV5 {
             String block = "";
             if ("assistant".equals(role)) {
                 StringBuilder b = new StringBuilder();
-                String txt = TraeWeb.textOf(m.opt("content")).trim();
+                String txt = safeTranscriptText(TraeWeb.textOf(m.opt("content")).trim());
                 if (!txt.isEmpty()) b.append("Assistant: ").append(txt);
                 JSONArray tcs = m.optJSONArray("tool_calls");
                 if (tcs != null) for (int i = 0; i < tcs.length(); i++) {
@@ -183,16 +201,16 @@ public final class TraeV5 {
                     if (tc == null) continue;
                     JSONObject fn = tc.optJSONObject("function");
                     if (fn == null) fn = new JSONObject();
-                    String nm = fn.optString("name", tc.optString("name", "tool"));
-                    String args = fn.optString("arguments", "{}");
+                    String nm = safeTranscriptText(fn.optString("name", tc.optString("name", "tool")));
+                    String args = safeTranscriptText(fn.optString("arguments", "{}"));
                     if (b.length() > 0) b.append("\n\n");
-                    b.append("Assistant [tool_call ").append(nm).append("(").append(tc.optString("id", "")).append(")]: ").append(args);
+                    b.append("Assistant [tool_call ").append(nm).append("(").append(safeTranscriptText(tc.optString("id", ""))).append(")]: ").append(args);
                 }
                 block = b.toString();
             } else if ("tool".equals(role)) {
-                block = "Tool(" + m.optString("tool_call_id", "") + "): " + TraeWeb.textOf(m.opt("content")).trim();
+                block = "Tool(" + safeTranscriptText(m.optString("tool_call_id", "")) + "): " + safeTranscriptText(TraeWeb.textOf(m.opt("content")).trim());
             } else {
-                String txt = TraeWeb.textOf(m.opt("content")).trim();
+                String txt = safeTranscriptText(TraeWeb.textOf(m.opt("content")).trim());
                 if (!txt.isEmpty()) block = "User: " + txt;
             }
             if (block.isEmpty()) continue;
