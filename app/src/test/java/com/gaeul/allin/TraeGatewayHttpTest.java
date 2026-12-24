@@ -658,17 +658,24 @@ public final class TraeGatewayHttpTest {
     public static void main(String[] args) throws Exception {
         GatewayServer.TraeRateHistory history = new GatewayServer.TraeRateHistory();
         history.asked(0);
-        check(history.refused(0) == 120, "first 4011 is short");
+        check(history.refused(0) == 5, "first 4011 is short");
+        history.asked(1_000);
+        check(history.refused(1_000) == 10, "4011 escalates");
         history.asked(1_799_999);
-        check(history.refused(1_799_999) == 120, "4011 below threshold");
+        check(history.refused(1_799_999) == 20, "4011 below threshold");
         history.asked(1_800_000);
-        check(history.refused(1_800_000) == 1800, "persistent 4011");
+        check(history.refused(1_800_000) == 5, "idle resets 4011 streak");
         history.answered();
         history.asked(1_810_000);
-        check(history.refused(1_810_000) == 120, "successful reply resets 4011 history");
+        check(history.refused(1_810_000) == 5, "successful reply resets 4011 history");
         history.answered();
         history.asked(3_610_000);
-        check(history.refused(3_610_000) == 1800, "4011 after long idle");
+        check(history.refused(3_610_000) == 5, "4011 after long idle");
+        for (int i = 0; i < 8; i++) {
+            long t = 3_611_000L + i * 1_000L;
+            history.asked(t);
+            check(history.refused(t) <= 120, "4011 cooldown stays capped");
+        }
         Path dir=Files.createTempDirectory("trae-gateway-http");UsageLedger.init(dir.toFile());GatewayManagementCredential.init(dir.toFile());
         try(Upstream u=new Upstream();Upstream fallback=new Upstream()){if(args.length>0 && args[0].equals("--sessions")) sessions(dir,u,fallback); else if(args.length>0 && args[0].equals("--functions")) functions(dir,u,fallback); else if(args.length>0 && args[0].equals("--verdicts")) verdicts(dir,u,fallback); else if(args.length>0 && args[0].equals("--cancel")) cancel(dir,u,fallback); else {JSONObject cfg=config(fallback);try(Gateway g=new Gateway(cfg,dir,u)){successes(g,u);replayMessagesTools(g,u);structuredOutput(g,u);failures(g,u,fallback);api(g,u,cfg);}u.mode="ok";sessions(dir,u,fallback);functions(dir,u,fallback);verdicts(dir,u,fallback);cancel(dir,u,fallback);ideCatalog(dir,u,fallback);}}
         System.out.println("TraeGatewayHttpTest OK");
