@@ -58,7 +58,7 @@
             var cls = ev.target && typeof ev.target.className === 'string' ? '.' + ev.target.className.split(/\s+/)[0] : '';
             var x = ev.clientX !== undefined ? Math.round(ev.clientX) : -1;
             var y = ev.clientY !== undefined ? Math.round(ev.clientY) : -1;
-            trace('ev ' + kind + ' trust=' + ev.isTrusted + ' inCard=' + inside + ' sameBtn=' + sameBtn + ' target=' + tag + cls + ' xy=' + x + ',' + y);
+            trace('ev ' + kind + ' pt=' + (ev.pointerType || '-') + ' trust=' + ev.isTrusted + ' sameBtn=' + sameBtn + ' xy=' + x + ',' + y);
           } catch (e) {}
         }, true);
       });

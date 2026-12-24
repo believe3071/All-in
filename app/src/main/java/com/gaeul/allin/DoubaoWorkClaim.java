@@ -42,7 +42,7 @@ import java.util.concurrent.TimeUnit;
 final class DoubaoWorkClaim {
     static final String ACTIVITY_URL = "https://www.doubao.com/pc/agent-explore";
     static final String ASSET = "doubao_claim.js";
-    static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 SamanthaDoubao/2.33.5";
+    static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 SamanthaDoubao/2.33.5";
     static final long PAGE_TIMEOUT_MS = 45_000L;
     static final long TOTAL_TIMEOUT_MS = 110_000L;
     private static final Object ASSET_LOCK = new Object();
@@ -339,9 +339,13 @@ final class DoubaoWorkClaim {
                     float y = (float) (cssY * scale) - view.getScrollY();
                     xy[0] = x; xy[1] = y;
                     downAt[0] = SystemClock.uptimeMillis();
-                    MotionEvent press = MotionEvent.obtain(downAt[0], downAt[0], MotionEvent.ACTION_DOWN, x, y, 0);
-                    try { press.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
-                    try { ok[0] = view.dispatchTouchEvent(press); } catch (Throwable ignored) { } finally { press.recycle(); }
+                    // 桌面活动风控（bdms 采集 moveList/clickList）期望鼠标轨迹而非触摸屏点击：
+                    // 先派发鼠标移动序列，再用鼠标按键按下。
+                    long t0 = downAt[0];
+                    dispatchMouse(view, MotionEvent.ACTION_HOVER_MOVE, x - 60, y - 30, t0 - 60, t0 - 60);
+                    dispatchMouse(view, MotionEvent.ACTION_HOVER_MOVE, x - 25, y - 12, t0 - 40, t0 - 40);
+                    dispatchMouse(view, MotionEvent.ACTION_HOVER_MOVE, x, y, t0 - 20, t0 - 20);
+                    ok[0] = dispatchMouse(view, MotionEvent.ACTION_DOWN, x, y, t0, t0);
                     try {
                         android.util.Log.d("AllInDoubao", "tap down id=" + id + " scale=" + scale
                                 + " view=" + view.getWidth() + "x" + view.getHeight()
@@ -356,13 +360,27 @@ final class DoubaoWorkClaim {
                     if (view == null) return;
                     long now = SystemClock.uptimeMillis();
                     long dt = downAt[0] > 0 ? downAt[0] : now - 120;
-                    MotionEvent release = MotionEvent.obtain(dt, now, MotionEvent.ACTION_UP, xy[0], xy[1], 0);
-                    try { release.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
-                    try { ok[1] = view.dispatchTouchEvent(release); } catch (Throwable ignored) { } finally { release.recycle(); }
+                    ok[1] = dispatchMouse(view, MotionEvent.ACTION_UP, xy[0], xy[1], dt, now);
                     try { android.util.Log.d("AllInDoubao", "tap up id=" + id + " ok=" + ok[1]); } catch (Throwable ignored) { }
                 }
             });
             ackTap(id);
+        }
+
+        private boolean dispatchMouse(WebView view, int action, float x, float y, long downTime, long eventTime) {
+            android.view.MotionEvent.PointerProperties[] props = new android.view.MotionEvent.PointerProperties[1];
+            props[0] = new android.view.MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = android.view.MotionEvent.TOOL_TYPE_MOUSE;
+            android.view.MotionEvent.PointerCoords[] coords = new android.view.MotionEvent.PointerCoords[1];
+            coords[0] = new android.view.MotionEvent.PointerCoords();
+            coords[0].x = x; coords[0].y = y; coords[0].pressure = 1f; coords[0].size = 1f;
+            boolean isDown = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP;
+            MotionEvent ev = MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0,
+                    isDown ? MotionEvent.BUTTON_PRIMARY : 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+            try {
+                return action == MotionEvent.ACTION_HOVER_MOVE ? view.dispatchGenericMotionEvent(ev) : view.dispatchTouchEvent(ev);
+            } catch (Throwable ignored) { return false; } finally { ev.recycle(); }
         }
 
         private void ackTap(final long id) {
