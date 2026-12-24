@@ -90,6 +90,32 @@ public final class CheckinCenterRegressionTest {
         }
     }
 
+    static void raccoonStatusDoesNotBlockClaim() throws Exception {
+        Host h=new Host(config("raccoon",account("a")));AtomicInteger checkins=new AtomicInteger(),statuses=new AtomicInteger();long[] clock={1794564000000L};
+        JSONObject statusRead=new JSONObject().put("outcome","unknown").put("phase","status")
+                .put("reasonCode","no_today_record").put("claimPossible",false)
+                .put("coverageComplete",true).put("billsRead",30).put("message","已查到账单，但暂未找到今天的签到奖励记录。");
+        try(CheckinCenter c=new CheckinCenter(h,new CheckinCenter.Transport(){
+            public JSONObject checkin(String p,JSONObject a){
+                if(checkins.incrementAndGet()==1)
+                    return new JSONObject().put("outcome","failed").put("safeToRetry",true).put("claimPossible",false)
+                            .put("message","自动领取未成功：Cannot read properties of null (reading 'payload')");
+                return new JSONObject().put("outcome","claimed").put("verified",true).put("credit",25);
+            }
+            public JSONObject status(String p,JSONObject a){statuses.incrementAndGet();return new JSONObject(statusRead.toString());}
+        },()->clock[0])) {
+            check(c.runOne("raccoon","a",false).getString("outcome").equals("failed"),"raccoon claim failure recorded");
+            c.reconcile("raccoon","a");
+            JSONObject row=h.value.optJSONObject("checkin").optJSONObject("records").optJSONObject("raccoon:a");
+            check(statuses.get()==1,"status query executed");
+            check(row.optBoolean("claimPossible"),"bill-only status keeps claim possible");
+            check(row.optLong("nextAt",Long.MAX_VALUE)<CheckinCenter.nextDay(clock[0]),"status query does not fence until tomorrow");
+            JSONObject retry=c.runOne("raccoon","a",true);
+            check(checkins.get()==2,"automatic claim retry survives status query: "+retry);
+            check("claimed".equals(retry.getString("outcome")) && retry.optInt("credit")==25,"raccoon reward confirmed");
+        }
+    }
+
     public static void main(String[] args)throws Exception {try(CheckinCenter center=new CheckinCenter(null,null)){
             java.lang.reflect.Method op=CheckinCenter.class.getDeclaredMethod("operationResult",String.class,String.class,String.class,JSONObject.class);
             op.setAccessible(true);
@@ -99,5 +125,5 @@ public final class CheckinCenterRegressionTest {
                 check(note.contains("25") && note.contains("本次领取")==outcome.equals("claimed"),"confirmed credit distinguished from new grant");
             }
         }
-        retainReward();daily();unknownAndFailure();currentAccountAndSafety();concurrency();System.out.println("CheckinCenterRegressionTest PASS: "+checks+" checks");}
+        retainReward();daily();unknownAndFailure();currentAccountAndSafety();concurrency();raccoonStatusDoesNotBlockClaim();System.out.println("CheckinCenterRegressionTest PASS: "+checks+" checks");}
 }
