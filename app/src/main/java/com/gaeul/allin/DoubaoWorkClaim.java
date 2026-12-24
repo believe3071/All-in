@@ -54,7 +54,7 @@ final class DoubaoWorkClaim {
         String cookie = DoubaoWorkAuth.accountCookie(account);
         if (cookie.isEmpty()) return failure("豆包工作缺少 Cookie");
         Context app = context.getApplicationContext();
-        return new Session(app != null ? app : context, cookie).run();
+        return new Session(app != null ? app : context, cookie, account).run();
     }
 
     static JSONObject failure(String message) { return failure("failed", "", message); }
@@ -106,6 +106,7 @@ final class DoubaoWorkClaim {
     private static final class Session {
         final Context context;
         final String cookie;
+        final JSONObject account;
         final Object lock = new Object();
         final Handler main;
         final Bridge bridge = new Bridge(lock);
@@ -115,9 +116,10 @@ final class DoubaoWorkClaim {
         volatile boolean loaded, failed;
         volatile String error = "";
 
-        Session(Context context, String cookie) {
+        Session(Context context, String cookie, JSONObject account) {
             this.context = context;
             this.cookie = cookie;
+            this.account = account;
             this.main = new Handler(Looper.getMainLooper());
         }
 
@@ -134,7 +136,7 @@ final class DoubaoWorkClaim {
                 if (failed) return failure("豆包活动页加载失败：" + error);
                 if (!loaded) return failure("豆包活动页加载超时");
 
-                sleep(1200);
+                sleep(4500);
                 final String script = asset(context);
                 if (script.isEmpty()) return failure("签到脚本缺失");
                 final WebView view = webView;
@@ -257,6 +259,17 @@ final class DoubaoWorkClaim {
                     if (value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) continue;
                     cookies.setCookie("https://www.doubao.com", name + "=" + value + "; Domain=.doubao.com; Path=/; Secure");
                 }
+                // 活动页的 AgwCommonParam 会从 Cookie 读设备标识：账号里存了但 Cookie 里没有的补上。
+                String deviceId = account.optString("deviceId", ""), webId = account.optString("webId", "");
+                if (!deviceId.isEmpty() && !pairs.containsKey("device_id"))
+                    cookies.setCookie("https://www.doubao.com", "device_id=" + deviceId + "; Domain=.doubao.com; Path=/; Secure");
+                if (!webId.isEmpty() && !pairs.containsKey("web_id"))
+                    cookies.setCookie("https://www.doubao.com", "web_id=" + webId + "; Domain=.doubao.com; Path=/; Secure");
+                if (!webId.isEmpty() && !pairs.containsKey("tea_uuid"))
+                    cookies.setCookie("https://www.doubao.com", "tea_uuid=" + webId + "; Domain=.doubao.com; Path=/; Secure");
+                String fingerprint = account.optString("fingerprint", "");
+                if (!fingerprint.isEmpty() && !pairs.containsKey("s_v_web_id"))
+                    cookies.setCookie("https://www.doubao.com", "s_v_web_id=" + fingerprint + "; Domain=.doubao.com; Path=/; Secure");
                 cookies.flush();
 
                 try {

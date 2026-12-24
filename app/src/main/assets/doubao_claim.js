@@ -179,8 +179,10 @@
       try { var parsed = JSON.parse(text); code = String(parsed.code !== undefined ? parsed.code : (parsed.data && parsed.data.biz_error ? parsed.data.biz_error.code : '')); } catch (e) {}
       var message = '';
       try { var p2 = JSON.parse(text); message = String(p2.message || p2.msg || (p2.data && p2.data.biz_error && p2.data.biz_error.message) || ''); } catch (e) {}
-      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '');
-      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '');
+      var path = '';
+      try { path = new URL(entry.url, location.href).pathname; } catch (e) { path = entry.url; }
+      if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
+      if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
     }
     return '';
   }
@@ -218,6 +220,9 @@
       }
       st.stage = 'check';
       report();
+      // 活动页的签到 SDK（biz_params/AgwCommonParam）在卡片出现后还要初始化几秒，
+      // 太早点会拿到 710010702 system error（peiniwan 的脚本固定等 7 秒再点）。
+      await sleep(5000);
       var button = cardButton();
       if (!button) {
         finish({ outcome: 'done', code: 'already', message: '每日签到卡片无按钮，今天已签到' });
@@ -237,8 +242,12 @@
       dismissDialogs();
       var settled = await waitSettled(9000);
       if (settled) { finish({ outcome: 'claimed', message: '已点击每日签到，页面已显示已签到' }); return; }
-      // 按钮还在：可能弹了二次确认或首次点击未生效，再点一次并复核
+      // 按钮还在：等 SDK 再初始化一会儿后重点一次并复核
       var again = cardButton();
+      if (again) {
+        await sleep(4000);
+        again = cardButton();
+      }
       if (again) {
         try { again.click(); trace('second click'); } catch (e) {}
         await sleep(2500);
