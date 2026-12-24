@@ -24589,6 +24589,8 @@ public class GatewayServer extends NanoHTTPD {
                 Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext,0L);
                 if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); return a; }
                 if(a!=null) last=a;
+                // 账号级失败（额度耗尽/限流/鉴权被拒）：同一账号不再换 agent_type 重试，直接交给调度器换下一个号。
+                if(a!=null && a.accountExhausted) return a;
             }
             if(last==null) {
                 out.status=502; out.body="Trae v5 未返回可用结果"; out.ok=false;
@@ -24614,8 +24616,10 @@ public class GatewayServer extends NanoHTTPD {
         out.ok=false; out.status=status; out.body=body;
         if("4011".equals(code)) {
             out.status=429; out.body="Trae 上游限流（code 4011），按优先度换下一个账号";
+            out.accountExhausted=true;
             markTraeRateLimit(out,accountId,code);
         } else if("4008".equals(code) || "5900000".equals(code)) {
+            out.accountExhausted=true;
             markTraeCreditLimit(out,accountId,true);
             if(out.traeCreditReset==0) {
                 out.status=429; out.switchAccount=true;
@@ -25125,6 +25129,8 @@ public class GatewayServer extends NanoHTTPD {
         boolean sent;
         /** 排队超时或 4011 限流：本次请求按优先度换下一个账号，不是终态失败。 */
         boolean switchAccount;
+        /** 账号级失败（4011 限流 / 4008、5900000 额度耗尽 / 401、403 鉴权）：同一账号不再换 agent_type 重试。 */
+        boolean accountExhausted;
         /** 这次失败是 v3 排队超时（只有它值得给 v5 兜底设首次出字预算）。 */
         boolean queueTimeout;
         /** 异常发生在 conn.getOutputStream() 建连/TLS 握手完成之前（尚未写出任何请求字节）。 */
