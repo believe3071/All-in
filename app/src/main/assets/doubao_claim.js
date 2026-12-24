@@ -262,10 +262,16 @@
       try { var p2 = JSON.parse(text); message = String(p2.message || p2.msg || (p2.data && p2.data.biz_error && p2.data.biz_error.message) || ''); } catch (e) {}
       var path = '';
       try { path = new URL(entry.url, location.href).pathname; } catch (e) { path = entry.url; }
-      if (path.indexOf('landing/checkin') >= 0) {
-        var q = '';
-        try { var u = new URL(entry.url, location.href); var params = []; u.searchParams.forEach(function (v, k) { params.push(k + (k === 'a_bogus' || k === 'msToken' ? ':len' + String(v).length : '=' + String(v).slice(0, 20))); }); q = params.join('&'); } catch (e) {}
-        trace('checkinInfo req=' + String(entry.req || '').slice(0, 120) + ' resp=' + String(entry.body || '').slice(0, 120) + ' q=' + q.slice(0, 900));
+      if (path.indexOf('landing/checkin') >= 0 || path.indexOf('campaign') >= 0 && path.indexOf('detail') >= 0 || path.indexOf('campaign/list') >= 0) {
+        try {
+          var u = new URL(entry.url, location.href);
+          var get = function (k) { return u.searchParams.get(k); };
+          var has = function (k) { var v = get(k); return v ? 'Y' + String(v).length : 'N'; };
+          var line1 = 'QS1 ' + path.slice(-24) + ' aid=' + get('aid') + ' pcv=' + get('pc_version') + ' dpcv=' + get('doubao_pc_version') + ' wp=' + get('web_platform') + ' rt=' + get('runtime') + '/' + get('runtime_version') + ' dp=' + get('device_platform') + '/' + get('doubao_device_platform') + ' os=' + get('os');
+          var line2 = 'QS2 ms=' + has('msToken') + ' ab=' + has('a_bogus') + ' dev=' + (get('device_id') ? 'Y' + String(get('device_id')).length : 'N') + ' wid=' + (get('web_id') ? 'Y' + String(get('web_id')).length : 'N') + ' status=' + entry.status + ' code=' + code + ' req=' + String(entry.req || '').slice(0, 80);
+          trace(line1.slice(0, 290));
+          trace(line2.slice(0, 290));
+        } catch (e) { trace('qs err ' + e); }
       }
       if (code && code !== '0') return 'code ' + code + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
       if (entry.status >= 400) return 'HTTP ' + entry.status + (message ? ' ' + message.slice(0, 60) : '') + ' @' + path;
