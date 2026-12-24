@@ -4175,7 +4175,8 @@ public class GatewayServer extends NanoHTTPD {
         String reason=claimed.optString("message","");
         JSONObject out=new JSONObject().put("outcome","failed").put("safeToRetry",true).put("claimPossible",true)
                 .put("automaticDailyClaim",true).put("reasonCode","automatic_daily_claim_failed")
-                .put("message","自动领取未成功："+(reason.isEmpty()?"稍后重试":reason));
+                .put("message","自动领取未成功："+(reason.isEmpty()?"稍后重试":reason)
+                        +(BackgroundKeepAlive.overlayGranted(context)?"":"；建议在 All In 权限中心开启「悬浮窗」后重试"));
         if(claimed.has("code"))out.put("businessCode",claimed.opt("code"));
         return out;
     }
