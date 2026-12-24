@@ -24618,12 +24618,12 @@ public class GatewayServer extends NanoHTTPD {
             out.status=429; out.body="Trae 上游限流（code 4011），按优先度换下一个账号";
             out.accountExhausted=true;
             markTraeRateLimit(out,accountId,code);
-        } else if("4008".equals(code) || "5900000".equals(code)) {
+        } else if("4008".equals(code)) {
             out.accountExhausted=true;
             markTraeCreditLimit(out,accountId,true);
             if(out.traeCreditReset==0) {
                 out.status=429; out.switchAccount=true;
-                out.body="Trae 当前账号额度不足（code "+code+"），按优先度换下一个账号";
+                out.body="Trae 当前账号额度不足（code 4008），按优先度换下一个账号";
             }
         } else if(status==401 || status==402 || status==403 || status==429 || status>=500) {
             // 保留原有的报错自动换号：鉴权/额度/限流/上游 5xx 都按优先度换下一个账号。

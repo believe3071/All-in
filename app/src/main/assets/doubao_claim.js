@@ -17,7 +17,12 @@
 
   var st = { stage: 'boot', outcome: null, result: null, message: '', tap: null, tapSeq: 0, tapAck: 0 };
   var net = [];
+  var netAll = [];
+  function recordAll(url, status) {
+    try { if (netAll.length < 60) netAll.push(String(url || '').replace(/^https?:\/\/[^/]+/, '').slice(0, 90) + ' ' + status); } catch (e) {}
+  }
   function recordNet(url, status, text, requestBody) {
+    recordAll(url, status);
     try {
       if (net.length < 20) net.push({ url: String(url || '').slice(0, 180), status: status, body: String(text || '').slice(0, 260), req: String(requestBody || '').slice(0, 300) });
     } catch (e) {}
@@ -33,6 +38,7 @@
           var reqBody = '';
           try { reqBody = (args[1] && args[1].body) ? String(args[1].body) : ''; } catch (e) {}
           var pending = originalFetch.apply(this, args);
+          pending.then(function (response) { try { recordAll(url, response.status); } catch (e) {} }).catch(function () { try { recordAll(url, 'ERR'); } catch (e) {} });
           if (/campaign|reward|checkin|sign|task/i.test(url)) {
             pending.then(function (response) {
               try {
@@ -50,6 +56,7 @@
       };
       XMLHttpRequest.prototype.send = function () {
         var xhr = this;
+        xhr.addEventListener('loadend', function () { try { recordAll(xhr.__allinUrl, xhr.status); } catch (e) {} });
         if (/campaign|reward|checkin|sign|task/i.test(xhr.__allinUrl || '')) {
           var body = arguments.length ? arguments[0] : '';
           xhr.addEventListener('load', function () {
@@ -111,6 +118,7 @@
   }
 
   function finish(result) {
+    try { if (netAll.length) trace('net ' + netAll.join(' | ')); } catch (e) {}
     st.stage = 'done';
     st.outcome = result.outcome || 'failed';
     st.message = result.message || '';
