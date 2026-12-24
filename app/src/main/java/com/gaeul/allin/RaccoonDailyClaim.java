@@ -46,7 +46,7 @@ final class RaccoonDailyClaim {
     static final String HOME_URL = ORIGIN + "/work/home";
     static final String ASSET = "raccoon_claim.js";
     static final long PAGE_TIMEOUT_MS = 45_000L;
-    static final long TOTAL_TIMEOUT_MS = 120_000L;
+    static final long TOTAL_TIMEOUT_MS = 150_000L;
     private static final Pattern CHROME_VERSION = Pattern.compile("Chrome/([0-9]+(?:\\.[0-9]+)*)");
     private static final Pattern SAFE_COOKIE = Pattern.compile("^[A-Za-z0-9._~+/=-]{1,4096}$");
     private static final Object ASSET_LOCK = new Object();
@@ -77,7 +77,7 @@ final class RaccoonDailyClaim {
         String version = "124.0.0.0";
         Matcher matcher = CHROME_VERSION.matcher(defaultUa == null ? "" : defaultUa);
         if (matcher.find()) version = matcher.group(1);
-        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + version + " Safari/537.36";
+        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + version + " Safari/537.36";
     }
 
     static JSONObject failure(String message) { return failure("failed", message, null); }
@@ -331,11 +331,14 @@ final class RaccoonDailyClaim {
                     WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                             width, height,
                             Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE,
-                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
                             PixelFormat.TRANSLUCENT);
                     params.gravity = Gravity.TOP | Gravity.START;
-                    params.alpha = 0.01f;
+                    params.alpha = 0.02f;
                     windowManager.addView(view, params);
+                    view.setFocusable(true);
+                    view.requestFocus();
+                    view.requestFocusFromTouch();
                     overlay = true;
                 } catch (Throwable ignored) {
                     // 无悬浮窗权限时仍尝试让未附着的 WebView 运行；页面可见性变 hidden 时验证码可能拒绝。
@@ -393,7 +396,24 @@ final class RaccoonDailyClaim {
             final CountDownLatch finished;
             final boolean[] accepted;
             final long downTime = SystemClock.uptimeMillis();
-            int step = 1;
+            final float[] points = buildTrajectory();
+            int step = 0;
+
+            /** 慢逼近(→22%) → 加速(→70%) → 犹豫(→92%) → 静止帧×2 → 末端甩鞭(→100%)。 */
+            private float[] buildTrajectory() {
+                java.util.ArrayList<Float> list = new java.util.ArrayList<>();
+                float p = 0f;
+                while (p < 0.92f) {
+                    float r = random.nextFloat();
+                    p += p < 0.22f ? 0.010f + r * 0.010f : p < 0.70f ? 0.030f + r * 0.025f : 0.012f + r * 0.016f;
+                    list.add(Math.min(p, 0.92f));
+                }
+                list.add(0.92f); list.add(0.92f);
+                list.add(0.955f); list.add(0.978f); list.add(0.994f); list.add(1.0f);
+                float[] out = new float[list.size()];
+                for (int i = 0; i < out.length; i++) out[i] = list.get(i);
+                return out;
+            }
 
             Drag(float sx, float sy, float ex, float ey, float dpr, CountDownLatch finished, boolean[] accepted) {
                 this.sx = sx; this.sy = sy; this.ex = ex; this.ey = ey; this.dpr = dpr;
@@ -402,25 +422,24 @@ final class RaccoonDailyClaim {
 
             void start() {
                 send(MotionEvent.ACTION_DOWN, sx, sy);
-                main.postDelayed(this, 60 + random.nextInt(140));
+                main.postDelayed(this, 50 + random.nextInt(20));
             }
 
             @Override public void run() {
                 try {
-                    if (step <= 64) {
-                        float progress = step / 64f;
-                        float eased = (float) (1 - Math.pow(1 - progress, 2.2));
-                        float x = sx + (ex - sx) * eased;
-                        float y = sy + (float) Math.sin(progress * Math.PI * 3) * 0.65f * dpr;
+                    if (step < points.length) {
+                        float progress = points[step];
+                        float x = sx + (ex - sx) * progress;
+                        float y = sy + progress * 3.4f * dpr + (random.nextFloat() - 0.5f) * 1.8f * dpr;
                         send(MotionEvent.ACTION_MOVE, x, y);
+                        boolean hold = step >= points.length - 6 && progress <= 0.921f;
+                        long delay = hold ? 30 + random.nextInt(25)
+                                : progress < 0.7f ? 8 + random.nextInt(12) : 14 + random.nextInt(16);
                         step++;
-                        main.postDelayed(this, 12 + random.nextInt(18));
-                    } else if (step == 65) {
-                        send(MotionEvent.ACTION_MOVE, ex, ey);
-                        step++;
-                        main.postDelayed(this, 160 + random.nextInt(220));
+                        if (step == points.length) delay += 45;
+                        main.postDelayed(this, delay);
                     } else {
-                        send(MotionEvent.ACTION_UP, ex, ey);
+                        send(MotionEvent.ACTION_UP, ex, sy + 3.4f * dpr);
                         accepted[0] = true;
                         finished.countDown();
                     }

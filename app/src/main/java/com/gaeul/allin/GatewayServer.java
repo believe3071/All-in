@@ -4158,27 +4158,6 @@ public class GatewayServer extends NanoHTTPD {
     private JSONObject raccoonAutomaticDailyClaim(JSONObject account,JSONObject pending) {
         String id=account.optString("id"),access=storedAccess(account);
         if(context==null||access.isEmpty())return pending;
-        // 桌面登录奖励接口是每日可调用的纯 HTTP 领取路径，无阿里云验证码（官方桌面端、
-        // SigninHub APK 与多个独立 DSH 小浣熊插件均走这条）。先尝试它，只有未确认领取时
-        // 才回退到隐藏 WebView 走网页版滑块，避免出现验证码等待超时。
-        try {
-            JSONObject desktop=raccoonApi(id,access).claimDesktopOnboarding();
-            if(desktop!=null && desktop.optBoolean("granted",false)) {
-                long credit=desktop.optLong("credit",0);
-                JSONObject verified=null;
-                for(int i=0;i<3;i++) {
-                    try { verified=raccoonApi(id,access).checkinStatus(System.currentTimeMillis()); } catch(Exception ignored) { }
-                    if(verified!=null && Boolean.TRUE.equals(verified.opt("verified")) && "done".equals(verified.optString("outcome"))) break;
-                    try { Thread.sleep(i==0?700L:(i==1?1500L:2500L)); } catch(InterruptedException ie){ Thread.currentThread().interrupt(); break; }
-                }
-                if(verified!=null && Boolean.TRUE.equals(verified.opt("verified")) && "done".equals(verified.optString("outcome")))
-                    return verified.put("automaticDailyClaim",true).put("evidenceType","official_daily_grant");
-                JSONObject out=new JSONObject().put("outcome","claimed").put("verified",true)
-                        .put("evidenceType","official_daily_grant").put("claimPossible",true).put("automaticDailyClaim",true);
-                if(credit>0)out.put("credit",credit);
-                return out.put("message",credit>0?"桌面登录奖励已领取（"+credit+" 积分）":"桌面登录奖励已领取");
-            }
-        } catch(Throwable ignored) { }
         JSONObject claimed;
         try {
             claimed=RaccoonDailyClaim.claim(context,access,account.optString("refresh",""));

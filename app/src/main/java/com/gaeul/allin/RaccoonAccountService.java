@@ -263,12 +263,7 @@ public final class RaccoonAccountService {
         String id=item.optString("bill_id", ""); if (id.isEmpty()) id=item.optString("biz_id", "");
         return id.isEmpty() ? item.optString("created_at", "") + ":" + item.optString("points", "") + ":" + item.optString("event_name", "") : id;
     }
-    /**
-     * Desktop login reward: POST /api/web/desktop/v1/login/points/grant with an empty body.
-     * This is the daily credit claim used by the official desktop client and by the
-     * independent Android/DSH raccoon integrations; unlike the web daily-claim endpoint it
-     * carries no Aliyun captcha. Explicit opt-in because it is a write operation.
-     */
+    /** One-time desktop onboarding reward: POST /api/web/desktop/v1/login/points/grant (not the daily claim). */
     public JSONObject claimDesktopOnboarding() throws IOException {
         try {
             JSONObject data=get("POST", "/api/web/desktop/v1/login/points/grant", true);

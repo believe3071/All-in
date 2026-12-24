@@ -1,9 +1,9 @@
 /*
  * 小浣熊每日积分自动领取（WebView 页面内脚本）。
- * 移植自 kupakupar/kupa-raccoon-plugin 的 claim-worker.mjs（MIT）：
- *   官方页面 prepare -> 阿里云验证码 2.0 无痕/滑块 -> captchaVerifyCallback 内立即 daily-claim。
- * 页面通过 window.AllInClaim.state(json) 把状态回传宿主；滑块拖动由宿主用真实触摸事件完成，
- * 完成后回调 window.__allinClaimDragAck(id, ok)。
+ * 滑块流程对齐 nircikt/magpie-raccoon 实测 10/10 通过的方案：
+ *   setting_info 预检 -> prepare -> 同页只 initAliyunCaptcha 一次（success/fail 回调）
+ *   -> instance.refresh() + instance.show() 起弹窗 -> 宿主原生触摸按真人轨迹拖到轨道末端
+ *   -> 拿到 captchaVerifyParam 后自己 POST daily-claim。
  */
 (function () {
   'use strict';
@@ -12,13 +12,14 @@
 
   var CLAIM_PATH = '/api/web/points/v2/daily-claim';
   var PREPARE_PATH = '/api/web/points/v2/daily-claim/prepare';
+  var SETTING_PATH = '/api/web/office/v3/setting_info';
   var SDK_URL = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
   var SCENE_ID = '1pkmy0x3';
   var EXPIRED_CODES = { 1000203: true, 1000207: true };
 
   var st = {
     stage: 'boot', outcome: null, result: null,
-    drag: null, dragSeq: 0, dragAck: 0, code: null, message: ''
+    drag: null, dragSeq: 0, dragAck: 0, dragOk: false, code: null, message: ''
   };
 
   function report() {
@@ -63,17 +64,17 @@
     });
   }
 
-  function post(path, body, token) {
-    var request = fetch(path, {
-      method: 'POST',
+  function requestJson(method, path, body, token) {
+    var req = fetch(path, {
+      method: method,
       credentials: 'include',
       headers: {
         Accept: 'application/json',
         Authorization: 'Bearer ' + token,
-        'Content-Type': 'application/json',
-        'X-Raccoon-Language': 'zh'
+        'X-Raccoon-Language': 'zh',
+        'Content-Type': 'application/json'
       },
-      body: JSON.stringify(body || {})
+      body: method === 'POST' ? JSON.stringify(body || {}) : undefined
     }).then(function (response) {
       return response.text().then(function (text) {
         var payload;
@@ -81,8 +82,11 @@
         return { status: response.status, payload: payload };
       });
     });
-    return withTimeout(request, 25000, '每日积分请求');
+    return withTimeout(req, 20000, '每日积分请求');
   }
+
+  function post(path, body, token) { return requestJson('POST', path, body, token); }
+  function get(path, token) { return requestJson('GET', path, null, token); }
 
   function payloadCode(payload) {
     var n = Number(payload && payload.code);
@@ -91,7 +95,7 @@
 
   function payloadMessage(payload, fallback) {
     if (!payload) return fallback || '请求失败';
-    var text = payload.details || payload.message || fallback || '请求失败';
+    var text = payload.message || payload.details || fallback || '请求失败';
     return String(text).slice(0, 200);
   }
 
@@ -163,11 +167,131 @@
     });
   }
 
-  function resultFromClaim(response) {
+  function createCaptchaElements() {
+    try { window.__allinCaptchaInst && window.__allinCaptchaInst.destroyCaptcha && window.__allinCaptchaInst.destroyCaptcha(); } catch (e) {}
+    var stale = document.querySelectorAll('#aliyunCaptcha-window-popup, #aliyunCaptcha-mask, #allin-claim-captcha');
+    for (var i = 0; i < stale.length; i++) { try { stale[i].remove(); } catch (e) {} }
+    var host = document.createElement('div');
+    host.id = 'allin-claim-captcha';
+    host.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;';
+    var button = document.createElement('button');
+    button.id = 'allin-claim-captcha-btn';
+    button.type = 'button';
+    button.textContent = '安全验证';
+    button.style.cssText = 'padding:6px 12px;font-size:14px';
+    host.appendChild(button);
+    document.body.appendChild(host);
+  }
+
+  async function initCaptchaOnce(ev) {
+    createCaptchaElements();
+    window.AliyunCaptchaConfig = { region: 'cn', prefix: 'hk1r5l' };
+    await window.initAliyunCaptcha({
+      SceneId: SCENE_ID,
+      mode: 'popup',
+      element: '#allin-claim-captcha',
+      button: '#allin-claim-captcha-btn',
+      language: 'zh',
+      slideStyle: { width: 320, height: 40 },
+      getInstance: function (value) {
+        ev.instance = value;
+        ev.ready = !!value;
+        if (value) window.__allinCaptchaInst = value;
+        trace('instance ' + (value ? 'ready' : 'null'));
+      },
+      success: function (param) {
+        if (!param) return;
+        ev.successParam = param;
+        ev.successSeq += 1;
+        trace('captcha success len=' + String(param).length);
+      },
+      fail: function (err) {
+        var code = (err && (err.verifyCode || err.code)) || String(err || 'FAIL');
+        ev.failCode = String(code).slice(0, 40);
+        ev.failSeq += 1;
+        trace('captcha fail ' + ev.failCode);
+      },
+      onError: function (value) {
+        ev.errorSeq += 1;
+        ev.error = String((value && value.message) || value || 'Captcha SDK error').slice(0, 200);
+        trace('sdk error ' + ev.error);
+      }
+    });
+  }
+
+  function innerCaptcha(ev) {
+    try {
+      var inst = ev.instance;
+      return (inst && inst.captcha && inst.captcha.AliyunCaptcha) || inst;
+    } catch (e) { return null; }
+  }
+
+  async function refreshChallenge(ev) {
+    st.stage = 'refresh';
+    report();
+    var inner = innerCaptcha(ev);
+    try { if (inner && inner.refresh) inner.refresh(); } catch (e) { trace('refresh err ' + e); }
+    await sleep(1500);
+    try { if (ev.instance && ev.instance.show) ev.instance.show(); } catch (e) {}
+    await sleep(900);
+    var slider = document.getElementById('aliyunCaptcha-sliding-slider');
+    if (!isVisible(slider)) {
+      try { document.getElementById('allin-claim-captcha-btn').click(); } catch (e) {}
+      await sleep(1500);
+    }
+  }
+
+  async function waitFor(predicate, timeoutMs) {
+    var deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await sleep(120);
+    }
+    return predicate();
+  }
+
+  function sliderGeometry() {
+    var slider = document.getElementById('aliyunCaptcha-sliding-slider');
+    if (!isVisible(slider)) return null;
+    var wrapper = document.getElementById('aliyunCaptcha-sliding-wrapper') ||
+                  document.getElementById('aliyunCaptcha-sliding-text-box');
+    if (!wrapper) return null;
+    var r = slider.getBoundingClientRect();
+    var w = wrapper.getBoundingClientRect();
+    if (!(w.width > r.width * 2)) return null;
+    return { sx: r.x + r.width / 2, sy: r.y + r.height / 2, ex: w.x + w.width - r.width / 2 };
+  }
+
+  async function doDragRound(ev, geo) {
+    ev.handledSuccess = ev.successSeq;
+    ev.handledFail = ev.failSeq;
+    st.stage = 'dragging';
+    var id = ++st.dragSeq;
+    st.drag = { id: id, sx: geo.sx, sy: geo.sy, ex: geo.ex, ey: geo.sy, dpr: window.devicePixelRatio || 1 };
+    report();
+    var acked = await waitFor(function () { return st.dragAck === id; }, 20000);
+    st.drag = null;
+    st.stage = 'verify';
+    report();
+    trace('drag ack ' + acked + ' ok=' + st.dragOk);
+    var got = await waitFor(function () {
+      return ev.successSeq > ev.handledSuccess || ev.failSeq > ev.handledFail;
+    }, 12000);
+    return got;
+  }
+
+  async function resultFromClaimResponse(response) {
     var payload = response.payload || {};
     var data = payload.data || {};
     var code = payloadCode(payload);
-    if (response.status === 200 && code === 0 && data.status === 'claimed') {
+    var biz = String(payload.biz_code || '');
+    if (code === 1000204 || biz === 'POINTS_DAILY_CLAIM_ALREADY_CLAIMED') {
+      return { outcome: 'done', message: 'alreadyClaimed' };
+    }
+    if (response.status === 200 && code === 0) {
+      if (data.status && data.status !== 'claimed') {
+        return { outcome: 'failed', code: code, message: '领取响应 status=' + data.status };
+      }
       return {
         outcome: 'claimed',
         businessDate: data.business_date,
@@ -176,250 +300,33 @@
         message: '官方每日积分领取成功'
       };
     }
-    if (code === 1000204) return { outcome: 'done', message: 'alreadyClaimed' };
-    return { outcome: 'failed', code: code, message: payloadMessage(payload, 'HTTP ' + response.status) };
-  }
-
-  function createCaptchaElements() {
-    try { window.__raccoonCaptchaInstance && window.__raccoonCaptchaInstance.destroyCaptcha && window.__raccoonCaptchaInstance.destroyCaptcha(); } catch (e) {}
-    var stale = document.querySelectorAll('#aliyunCaptcha-window-popup, #aliyunCaptcha-mask, #allin-claim-captcha');
-    for (var i = 0; i < stale.length; i++) { try { stale[i].remove(); } catch (e) {} }
-    var host = document.createElement('div');
-    host.id = 'allin-claim-captcha';
-    var button = document.createElement('button');
-    button.id = 'allin-claim-captcha-btn';
-    button.type = 'button';
-    button.textContent = '安全验证';
-    button.style.cssText = 'position:fixed;left:12px;top:12px;z-index:2147483000;padding:6px 12px;font-size:14px';
-    host.appendChild(button);
-    document.body.appendChild(host);
-    return button;
-  }
-
-  async function initializeCaptcha(token, claimToken, ev) {
-    createCaptchaElements();
-    window.AliyunCaptchaConfig = { region: 'cn', prefix: 'hk1r5l' };
-    await window.initAliyunCaptcha({
-      SceneId: SCENE_ID,
-      mode: 'popup',
-      element: '#allin-claim-captcha',
-      button: '#allin-claim-captcha-btn',
-      language: 'cn',
-      slideStyle: { width: 320, height: 40 },
-      rem: Math.min(1, (window.innerWidth - 32) / 320),
-      getInstance: function (value) {
-        ev.instance = value;
-        ev.ready = !!value;
-        if (value && ev.retryPending) {
-          ev.retryPending = false;
-          if (ev.retryTimer) { clearTimeout(ev.retryTimer); ev.retryTimer = 0; }
-          ev.ignoreVerifyFailedClose = true;
-        }
-        trace('instance ' + (value ? 'ready' : 'null'));
-      },
-      captchaVerifyCallback: async function (param) {
-        ev.respSeq += 1;
-        var seq = ev.respSeq;
-        try {
-          var response = await post(CLAIM_PATH, { claim_token: claimToken, captcha_param: param }, token);
-          var code = payloadCode(response.payload);
-          ev.lastResp = { seq: seq, status: response.status, payload: response.payload };
-          trace('claim resp ' + response.status + ' code=' + code);
-          if (code === 1000201 && ev.sliderPending) {
-            ev.sliderPending = false;
-            ev.retryPending = true;
-            ev.retryTimer = setTimeout(function () {
-              ev.retryTimer = 0;
-              if (ev.retryPending) {
-                try { ev.instance && ev.instance.reInitCaptcha && ev.instance.reInitCaptcha(); } catch (e) {}
-              }
-            }, 500);
-          }
-          return { captchaResult: code === 0 || code === 1000206, bizResult: code === 0 };
-        } catch (error) {
-          ev.lastResp = { seq: seq, status: 0, payload: { code: 'REQUEST_ERROR', message: String((error && error.message) || error) } };
-          trace('claim request error ' + ((error && error.message) || error));
-          return { captchaResult: false, bizResult: false };
-        }
-      },
-      onBizResultCallback: function (value) {
-        ev.businessSeq += 1;
-        ev.businessResult = value === true;
-      },
-      onError: function (value) {
-        ev.errorSeq += 1;
-        ev.error = String((value && value.message) || value || 'Captcha SDK error').slice(0, 200);
-        trace('sdk error ' + ev.error);
-      },
-      onClose: function (value) {
-        if (value === 'verifyFailed' && (ev.retryPending || ev.ignoreVerifyFailedClose)) {
-          ev.ignoreVerifyFailedClose = false;
-          return;
-        }
-        ev.closeSeq += 1;
-        ev.closeReason = String(value || 'userDismiss').slice(0, 80);
-        trace('sdk close ' + ev.closeReason);
-      }
-    });
-    trace('initAliyunCaptcha returned');
-  }
-
-  async function waitFor(predicate, timeoutMs) {
-    var deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (predicate()) return true;
-      await sleep(100);
-    }
-    return predicate();
-  }
-
-  async function clickMainButton() {
-    var button = document.getElementById('allin-claim-captcha-btn');
-    if (!button) return false;
-    try { button.click(); return true; } catch (e) { return false; }
-  }
-
-  async function dragSliderOnce(slider, track, ev) {
-    await sleep(350 + Math.floor(Math.random() * 250));
-    var sliderBox = slider.getBoundingClientRect();
-    var trackBox = track.getBoundingClientRect();
-    if (!sliderBox || !trackBox) return 'timeout';
-    var sx = sliderBox.x + sliderBox.width / 2;
-    var sy = sliderBox.y + sliderBox.height / 2;
-    var ex = trackBox.x + trackBox.width + 8;
-    var id = ++st.dragSeq;
-    st.stage = 'dragging';
-    st.drag = { id: id, sx: sx, sy: sy, ex: ex, ey: sy, dpr: window.devicePixelRatio || 1 };
-    report();
-    var acked = await waitFor(function () { return st.dragAck === id; }, 9000);
-    st.drag = null;
-    st.stage = 'waiting';
-    report();
-    if (!acked) return 'timeout';
-    var deadline = Date.now() + 14000;
-    while (Date.now() < deadline) {
-      if (ev.respSeq > ev.handledResp && ev.lastResp && ev.lastResp.seq === ev.respSeq) return 'resp';
-      if (isVisible(document.getElementById('aliyunCaptcha-sliding-refresh'))) return 'rejected';
-      if (ev.closeSeq > 0) return 'rejected';
-      await sleep(120);
-    }
-    return 'timeout';
-  }
-
-  async function runPrepared(token, claimToken) {
-    var ev = {
-      respSeq: 0, lastResp: null, handledResp: 0, ready: false, instance: null,
-      retryPending: false, retryTimer: 0, sliderPending: false, ignoreVerifyFailedClose: false,
-      closeSeq: 0, closeReason: '', errorSeq: 0, error: '', businessSeq: 0, businessResult: undefined
-    };
-    st.stage = 'captcha-init';
-    report();
-    await initializeCaptcha(token, claimToken, ev);
-    var ready = await waitFor(function () { return ev.ready === true || ev.errorSeq > 0; }, 15000);
-    if (!ev.ready) throw new Error(ev.error || '验证码 SDK 未就绪');
-    await sleep(2000 + Math.floor(Math.random() * 500));
-    st.stage = 'click';
-    report();
-    await clickMainButton();
-
-    var deadline = Date.now() + 25000;
-    var challengeRejections = 0;
-    var dragRounds = 0;
-    var lastSliderSig = '';
-    while (Date.now() < deadline) {
-      if (ev.respSeq > ev.handledResp) {
-        var response = ev.lastResp;
-        if (!response || response.seq !== ev.respSeq) { await sleep(60); continue; }
-        ev.handledResp = ev.respSeq;
-        lastSliderSig = '';
-        var code = payloadCode(response.payload);
-        if (code === 0 || code === 1000204) {
-          var result = resultFromClaim(response);
-          if (result.outcome === 'claimed' || result.outcome === 'done') return result;
-          return { outcome: 'failed', code: code, message: result.message };
-        }
-        if (code === 1000201) {
-          challengeRejections += 1;
-          if (challengeRejections > 2) {
-            return { outcome: 'failed', code: 1000201, message: payloadMessage(response.payload, '阿里云验证码未通过') };
-          }
-          ev.sliderPending = false;
-          await sleep(650);
-          await waitFor(function () { return ev.ready === true && ev.retryPending !== true; }, 12000);
-          await clickMainButton();
-          deadline = Date.now() + 25000;
-          continue;
-        }
-        return { outcome: 'failed', code: code, message: payloadMessage(response.payload, 'HTTP ' + response.status) };
-      }
-
-      var slider = document.getElementById('aliyunCaptcha-sliding-slider');
-      var track = document.getElementById('aliyunCaptcha-sliding-text-box');
-      if (isVisible(slider) && track) {
-        var sliderBox = slider.getBoundingClientRect();
-        var sig = Math.round(sliderBox.x) + ':' + Math.round(sliderBox.y) + ':' + Math.round(sliderBox.width);
-        if (sig !== lastSliderSig) {
-          lastSliderSig = sig;
-          dragRounds += 1;
-          ev.sliderPending = true;
-          var dragResult = await dragSliderOnce(slider, track, ev);
-          if (dragResult === 'rejected') {
-            if (dragRounds >= 3) {
-              return { outcome: 'failed', code: 'CAPTCHA_CLIENT_REJECTED', message: '阿里云验证码未接受滑块验证' };
-            }
-            var refresh = document.getElementById('aliyunCaptcha-sliding-refresh');
-            if (isVisible(refresh)) { try { refresh.click(); } catch (e) {} }
-            await sleep(800);
-            lastSliderSig = '';
-            deadline = Date.now() + 25000;
-          } else if (dragResult === 'timeout') {
-            if (dragRounds >= 3) {
-              return { outcome: 'failed', code: 'CAPTCHA_SLIDER_TIMEOUT', message: '滑块验证等待超时' };
-            }
-          }
-          continue;
-        }
-      }
-
-      if (ev.closeSeq > 0 && ev.closeReason === 'verifyFailed' && dragRounds > 0) {
-        ev.closeSeq = 0;
-        if (dragRounds >= 3) {
-          return { outcome: 'failed', code: 'CAPTCHA_CLIENT_REJECTED', message: '阿里云验证码未接受滑块验证' };
-        }
-        var refreshButton = document.getElementById('aliyunCaptcha-sliding-refresh');
-        if (isVisible(refreshButton)) { try { refreshButton.click(); } catch (e) {} }
-        await sleep(800);
-        lastSliderSig = '';
-        deadline = Date.now() + 25000;
-        continue;
-      }
-      await sleep(120);
-    }
-    return { outcome: 'failed', code: 'CAPTCHA_TIMEOUT', message: '验证码等待超时' };
-  }
-
-  async function prepare(token) {
-    return await post(PREPARE_PATH, {}, token);
+    return null;
   }
 
   async function run(token) {
     try {
-      st.stage = 'page';
+      st.stage = 'precheck';
       report();
       await dismissNotices();
       if (hasBlockingTerms()) {
-        finish({
-          outcome: 'captcha', manualAction: 'terms',
-          message: '小浣熊要求先处理附加服务条款；请在官方网页中自行阅读并同意后再签到。'
-        });
+        finish({ outcome: 'captcha', manualAction: 'terms', message: '小浣熊要求先处理附加服务条款；请在官方网页中自行阅读并同意后再签到。' });
+        return;
+      }
+      var pre = await get(SETTING_PATH, token).catch(function () { return null; });
+      var daily = pre && pre.payload && pre.payload.data && pre.payload.data.daily_point_claim;
+      if (daily && daily.enabled === true && daily.status === 'claimed') {
+        finish({ outcome: 'done', message: 'alreadyClaimed' });
         return;
       }
 
       st.stage = 'prepare';
       report();
-      var prep = await prepare(token);
+      var prep = await post(PREPARE_PATH, {}, token);
       var prepCode = payloadCode(prep.payload);
-      if (prepCode === 1000204) { finish({ outcome: 'done', message: 'alreadyClaimed' }); return; }
+      if (prepCode === 1000204 || String(prep.payload && prep.payload.biz_code) === 'POINTS_DAILY_CLAIM_ALREADY_CLAIMED') {
+        finish({ outcome: 'done', message: 'alreadyClaimed' });
+        return;
+      }
       var prepData = prep.payload && prep.payload.data;
       if (prep.status !== 200 || prepCode !== 0 || !prepData || !prepData.claim_token) {
         finish({ outcome: 'failed', code: prepCode, message: payloadMessage(prep.payload, 'HTTP ' + prep.status) });
@@ -429,31 +336,72 @@
 
       st.stage = 'sdk';
       report();
-      window.AliyunCaptchaConfig = { region: 'cn', prefix: 'hk1r5l' };
       await loadSdk();
-
-      for (var round = 0; round < 2; round++) {
-        var outcome = await runPrepared(token, claimToken);
-        if (outcome && EXPIRED_CODES[Number(outcome.code)]) {
-          var again = await prepare(token);
-          var againCode = payloadCode(again.payload);
-          if (againCode === 1000204) { finish({ outcome: 'done', message: 'alreadyClaimed' }); return; }
-          var againData = again.payload && again.payload.data;
-          if (again.status !== 200 || againCode !== 0 || !againData || !againData.claim_token) {
-            finish({ outcome: 'failed', code: againCode, message: payloadMessage(again.payload, 'HTTP ' + again.status) });
-            return;
-          }
-          claimToken = againData.claim_token;
-          continue;
-        }
-        finish(outcome || { outcome: 'failed', message: '领取状态机未返回结果' });
+      var ev = {
+        ready: false, instance: null, errorSeq: 0, error: '',
+        successSeq: 0, successParam: null, failSeq: 0, failCode: ''
+      };
+      await initCaptchaOnce(ev);
+      var ready = await waitFor(function () { return ev.ready || ev.errorSeq > 0; }, 20000);
+      if (!ev.ready) {
+        finish({ outcome: 'failed', code: 'CAPTCHA_SDK_ERROR', message: ev.error || '验证码 SDK 初始化超时' });
         return;
       }
-      finish({ outcome: 'failed', message: '领取状态机未返回结果' });
+
+      await refreshChallenge(ev);
+      var deadline = Date.now() + 100000;
+      var attempts = 0;
+      var lastNote = '滑块未出现';
+      while (Date.now() < deadline && attempts < 5) {
+        if (ev.successParam) {
+          var param = ev.successParam;
+          ev.successParam = null;
+          st.stage = 'claim';
+          report();
+          var response = await post(CLAIM_PATH, { claim_token: claimToken, captcha_param: param }, token);
+          var code = payloadCode(response.payload);
+          trace('claim resp ' + response.status + ' code=' + code);
+          var parsed = await resultFromClaimResponse(response);
+          if (parsed) { finish(parsed); return; }
+          if (EXPIRED_CODES[code]) {
+            var again = await post(PREPARE_PATH, {}, token);
+            var againData = again.payload && again.payload.data;
+            if (againData && againData.claim_token) claimToken = againData.claim_token;
+          } else if (code === 1000201) {
+            lastNote = '滑块令牌被拒（1000201）';
+            attempts += 1;
+            await refreshChallenge(ev);
+            continue;
+          } else {
+            finish({ outcome: 'failed', code: code, message: payloadMessage(response.payload, 'HTTP ' + response.status) });
+            return;
+          }
+        }
+        if (ev.failCode) {
+          var fcode = ev.failCode;
+          ev.failCode = '';
+          lastNote = '滑块校验未过（' + fcode + '）';
+          attempts += 1;
+          if (attempts >= 5) break;
+          await refreshChallenge(ev);
+          continue;
+        }
+        var geo = sliderGeometry();
+        if (!geo) {
+          await sleep(300);
+          if (Date.now() > deadline - 20000) break;
+          // 弹窗可能被关闭，重新唤起
+          var popup = document.getElementById('aliyunCaptcha-window-popup');
+          if (!isVisible(popup)) await refreshChallenge(ev);
+          continue;
+        }
+        var got = await doDragRound(ev, geo);
+        if (!got) lastNote = '拖动后未收到验证码回调';
+      }
+      finish({ outcome: 'failed', code: 'CAPTCHA_TIMEOUT', message: '自动滑块未完成：' + lastNote + '（重试 ' + attempts + ' 次）' });
     } catch (error) {
-      var code = error && error.code;
       finish({
-        outcome: 'failed', code: typeof code === 'number' ? code : null,
+        outcome: 'failed', code: 'CLAIM_EXCEPTION',
         message: String((error && error.message) || error).slice(0, 200)
       });
     }
@@ -461,7 +409,7 @@
 
   window.__allinStartClaim = function (token) { run(token); };
   window.__allinClaimDragAck = function (id, ok) {
-    if (ok) st.dragAck = id;
-    report();
+    st.dragOk = !!ok;
+    st.dragAck = id;
   };
 })();
