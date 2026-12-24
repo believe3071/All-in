@@ -677,7 +677,12 @@ public final class TraeGatewayHttpTest {
             check(history.refused(t) <= 120, "4011 cooldown stays capped");
         }
         Path dir=Files.createTempDirectory("trae-gateway-http");UsageLedger.init(dir.toFile());GatewayManagementCredential.init(dir.toFile());
-        try(Upstream u=new Upstream();Upstream fallback=new Upstream()){if(args.length>0 && args[0].equals("--sessions")) sessions(dir,u,fallback); else if(args.length>0 && args[0].equals("--functions")) functions(dir,u,fallback); else if(args.length>0 && args[0].equals("--verdicts")) verdicts(dir,u,fallback); else if(args.length>0 && args[0].equals("--cancel")) cancel(dir,u,fallback); else {JSONObject cfg=config(fallback);try(Gateway g=new Gateway(cfg,dir,u)){successes(g,u);replayMessagesTools(g,u);structuredOutput(g,u);failures(g,u,fallback);api(g,u,cfg);}u.mode="ok";sessions(dir,u,fallback);functions(dir,u,fallback);verdicts(dir,u,fallback);cancel(dir,u,fallback);ideCatalog(dir,u,fallback);}}
+        try(Upstream u=new Upstream();Upstream fallback=new Upstream()){
+            TraeAuth.setFixtureBase("http://127.0.0.1:"+u.server.getLocalPort());
+            try {
+                if(args.length>0 && args[0].equals("--sessions")) sessions(dir,u,fallback); else if(args.length>0 && args[0].equals("--functions")) functions(dir,u,fallback); else if(args.length>0 && args[0].equals("--verdicts")) verdicts(dir,u,fallback); else if(args.length>0 && args[0].equals("--cancel")) cancel(dir,u,fallback); else {JSONObject cfg=config(fallback);try(Gateway g=new Gateway(cfg,dir,u)){successes(g,u);replayMessagesTools(g,u);structuredOutput(g,u);failures(g,u,fallback);api(g,u,cfg);}u.mode="ok";sessions(dir,u,fallback);functions(dir,u,fallback);verdicts(dir,u,fallback);cancel(dir,u,fallback);ideCatalog(dir,u,fallback);}
+            } finally { TraeAuth.setFixtureBase(null); }
+        }
         System.out.println("TraeGatewayHttpTest OK");
     }
 }
