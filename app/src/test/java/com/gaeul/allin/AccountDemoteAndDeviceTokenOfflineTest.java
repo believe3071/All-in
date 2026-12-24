@@ -58,6 +58,23 @@ public final class AccountDemoteAndDeviceTokenOfflineTest {
                     "workbuddy", "wb-bad", now - 1000L);
             check((Long) MultiAccountGatewayOfflineTest.invoke(gw, "accountDemoteRemaining",
                     new Class<?>[]{targetType}, target) == 0L, "expired demotion is removed");
+            // Trae 4008/5900000 without a drained balance reading must still hold the
+            // account out of the priority rotation so the next request does not hit it again.
+            Class<?> attemptType = Class.forName("com.gaeul.allin.GatewayServer$Attempt");
+            Constructor<?> attemptCtor = attemptType.getDeclaredConstructor();
+            attemptCtor.setAccessible(true);
+            Object failure = attemptCtor.newInstance();
+            MultiAccountGatewayOfflineTest.invoke(gw, "traeV5Fail",
+                    new Class<?>[]{attemptType, String.class, int.class, String.class, String.class},
+                    failure, "trae-empty", 429, "Trae 当前账号额度不足（code 4008）", "4008");
+            check(attemptType.getDeclaredField("switchAccount").getBoolean(failure),
+                    "4008 falls through to the next priority account");
+            targetType.getDeclaredField("providerId").set(target, "trae-cn");
+            targetType.getDeclaredField("account").set(target, new JSONObject().put("id", "trae-empty"));
+            long creditLeft = (Long) MultiAccountGatewayOfflineTest.invoke(gw, "accountDemoteRemaining",
+                    new Class<?>[]{targetType}, target);
+            check(creditLeft > 1700000L && creditLeft <= 1800000L,
+                    "Trae 4008 demotes the account across requests for ~30 min");
         } finally {
             gw.stop();
         }

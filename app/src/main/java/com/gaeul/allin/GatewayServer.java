@@ -19387,6 +19387,8 @@ public class GatewayServer extends NanoHTTPD {
 
     /** 账号级故障后的降级保持：无码 401/5xx 也记，避免下一请求按优先度重新撞回坏号。 */
     private static final long ACCOUNT_DEMOTE_MS = 15L * 60L * 1000L;
+    /** Trae 4008/5900000 额度不足：比无码故障保持更久，避免每次新请求都先撞空号。 */
+    private static final long TRAE_CREDIT_DEMOTE_MS = 30L * 60L * 1000L;
     /** refresh 吊销（12153）不会自愈，长封到次日，只能重登恢复。 */
     private static final long ACCOUNT_REVOKED_DEMOTE_MS = 24L * 60L * 60L * 1000L;
     private java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil;
@@ -24683,9 +24685,20 @@ public class GatewayServer extends NanoHTTPD {
         } else if("4008".equals(code)) {
             out.accountExhausted=true;
             markTraeCreditLimit(out,accountId,true);
+            // 4008 本身不能证明当日额度耗尽（不写 resets_at），但足以跨请求降级，
+            // 否则下一请求按优先度仍会先撞同一个空号，再跳到低优先级账号。
+            demoteAccount("trae-cn",accountId,System.currentTimeMillis()+TRAE_CREDIT_DEMOTE_MS);
             if(out.traeCreditReset==0) {
                 out.status=429; out.switchAccount=true;
-                out.body="Trae 当前账号额度不足（code 4008），按优先度换下一个账号";
+                out.body="Trae 当前账号额度不足（code 4008），已降至低优先级保持 30 分钟，按优先度换下一个账号";
+            }
+        } else if("5900000".equals(code)) {
+            out.accountExhausted=true;
+            markTraeCreditLimit(out,accountId,true);
+            demoteAccount("trae-cn",accountId,System.currentTimeMillis()+TRAE_CREDIT_DEMOTE_MS);
+            if(out.traeCreditReset==0) {
+                out.status=429; out.switchAccount=true;
+                out.body="Trae 当前账号额度已耗尽（code 5900000），已降至低优先级保持 30 分钟，按优先度换下一个账号";
             }
         } else if(status==401 || status==402 || status==403 || status==429 || status>=500) {
             // 保留原有的报错自动换号：鉴权/额度/限流/上游 5xx 都按优先度换下一个账号。

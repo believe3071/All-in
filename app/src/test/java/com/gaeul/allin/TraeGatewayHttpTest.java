@@ -551,6 +551,9 @@ public final class TraeGatewayHttpTest {
             check(r.status==429 && new JSONObject(r.body).getJSONObject("error").getLong("resets_at")==midnight/1000,"4008 reset "+r.body);
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
             check(r.status==429 && u.count.get()==before+1 && r.body.contains("4008"),"no repeated outbound after exhaustion");
+            check(r.body.contains("保持 30 分钟"),"4008 demotes the account across requests: "+r.body);
+            MultiAccountGatewayOfflineTest.invoke(g.inner,"clearAccountDemote",
+                    new Class<?>[]{String.class,String.class},"trae-cn","account-fixture");
             check(g.inner.traeCredits().until("other",observed,true)==0,"isolated per account");
             pack.getJSONObject("usage").put("credits_amount",1);
             g.inner.traeCreditSummary("account-fixture",usage,observed);

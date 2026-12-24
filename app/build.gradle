@@ -274,6 +274,7 @@ def offlineTestMains = [
         'com.gaeul.allin.TraeStreamOfflineTest',
         'com.gaeul.allin.TraeWebOfflineTest',
         'com.gaeul.allin.TraeV5OfflineTest',
+        'com.gaeul.allin.TraeGatewayHttpTest',
         'com.gaeul.allin.TraeControlOfflineTest',
         'com.gaeul.allin.TraeControlLoginHttpTest',
         'com.gaeul.allin.TraeBrowserLoginHttpTest',
