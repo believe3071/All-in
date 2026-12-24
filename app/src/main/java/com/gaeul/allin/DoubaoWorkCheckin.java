@@ -75,7 +75,11 @@ final class DoubaoWorkCheckin {
             }
             return retryable((pageMessage.isEmpty() ? "页面已点击签到" : pageMessage) + "；官方状态尚未确认到账，稍后重试");
         }
-        return retryable(pageMessage.isEmpty() ? "页面签到未成功" : pageMessage);
+        JSONObject failed = retryable(pageMessage.isEmpty() ? "页面签到未成功" : pageMessage);
+        // 网页登录会话被官方拒绝(710010702)：停止后台/自动重复提交，保护当天奖励额度；
+        // 用户在官方电脑版客户端手动领取后可通过只读状态查询恢复状态。
+        if ("official_rejected".equals(code)) failed.put("retryBlocked", true);
+        return failed;
     }
 
     static JSONObject inactive() {

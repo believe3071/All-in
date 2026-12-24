@@ -33,8 +33,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * 豆包工作每日签到：隐藏 WebView 打开官方活动页点击「每日签到」。
  *
- * 服务端给 landing/checkin 的 710010702 与 item/reward/claim 的「领取结果确认中」都说明
- * 纯 HTTP 领不了 —— 需要活动页 JS 自己生成的 biz_params/AgwCommonParam。活动页还要求
+ * 活动页官方签到请求体仅含 scene（不带 biz_params）；服务端对网页登录会话（Web Cookie）
+ * 的 landing/checkin 会回 710010702（客户端会话限制，与参数/点击 isTrusted 无关），重试无益且
+ * 可能消耗当天奖励额度，因此遇到 710010702 立即停止重复提交并如实提示。活动页要求
  * navigator.userAgent 带 SamanthaDoubao（否则提示「仅支持在豆包电脑版」）。
  * 页面判据参考 peiniwan/doubao-work-checkin：卡片 [data-reward-code="daily_signin"]，
  * 未签有 button、已签 button 消失。
@@ -44,7 +45,7 @@ final class DoubaoWorkClaim {
     static final String ASSET = "doubao_claim.js";
     static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 SamanthaDoubao/2.33.5";
     static final long PAGE_TIMEOUT_MS = 45_000L;
-    static final long TOTAL_TIMEOUT_MS = 110_000L;
+    static final long TOTAL_TIMEOUT_MS = 90_000L;
     private static final Object ASSET_LOCK = new Object();
     private static String scriptCache;
 
@@ -113,7 +114,6 @@ final class DoubaoWorkClaim {
         final Object lock = new Object();
         final Handler main;
         final Bridge bridge = new Bridge(lock);
-        final DoubaoWorkCdp cdp = new DoubaoWorkCdp();
         volatile WebView webView;
         WindowManager windowManager;
         boolean overlay;
@@ -215,7 +215,6 @@ final class DoubaoWorkClaim {
 
         private boolean create() {
             try {
-                try { WebView.setWebContentsDebuggingEnabled(true); } catch (Throwable ignored) { }
                 WebView view = new WebView(context);
                 WebSettings settings = view.getSettings();
                 settings.setJavaScriptEnabled(true);
@@ -317,26 +316,28 @@ final class DoubaoWorkClaim {
             }
         }
 
-        /**
-         * 用真实触摸事件（isTrusted）在按钮坐标点一下。
-         * 注意：JS 传来的 rect 是 CSS 像素（相对可视视口），WebView 的 View 坐标要用
-         * view.getScale()（宽视口下不等于 devicePixelRatio）换算并减去滚动偏移；
-         * DOWN 与 UP 必须留出真实时间间隔，否则手势识别器会丢弃这次点击。
-         */
-        /** 用 CDP Input.dispatchMouseEvent 直接向内核查送桌面鼠标移动+点击（CSS 像素坐标，isTrusted=true）。 */
+        /** 页面点击无效时，用真实触摸事件（isTrusted）在按钮坐标点一下。 */
         private void performTap(JSONObject tap, long id) {
-            double cssX = tap.optDouble("x", -1);
-            double cssY = tap.optDouble("y", -1);
-            boolean ok = false;
-            if (cssX >= 0 && cssY >= 0 && cssX <= 5000 && cssY <= 20000) {
-                if (cdp.ensureConnected(android.os.Process.myPid())) ok = cdp.mouseClick(cssX, cssY);
-                else ok = false;
-            }
-            try { android.util.Log.d("AllInDoubao", "host tap result id=" + id + " ok=" + ok); } catch (Throwable ignored) { }
-            ackTap(id);
-        }
-
-        private void ackTap(final long id) {
+            final float dpr = (float) tap.optDouble("dpr", 1);
+            if (!(dpr > 0) || dpr > 8) return;
+            final float x = (float) (tap.optDouble("x", 0) * dpr);
+            final float y = (float) (tap.optDouble("y", 0) * dpr);
+            if (!(x > 0) || !(y > 0)) return;
+            final boolean[] ok = {false};
+            postAndWait(new Runnable() {
+                @Override public void run() {
+                    WebView view = webView;
+                    if (view == null) return;
+                    long down = SystemClock.uptimeMillis();
+                    MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, x, y, 0);
+                    MotionEvent release = MotionEvent.obtain(down, down + 80, MotionEvent.ACTION_UP, x, y, 0);
+                    try { press.setSource(InputDevice.SOURCE_TOUCHSCREEN); release.setSource(InputDevice.SOURCE_TOUCHSCREEN); } catch (Throwable ignored) { }
+                    try {
+                        ok[0] = view.dispatchTouchEvent(press);
+                        view.dispatchTouchEvent(release);
+                    } catch (Throwable ignored) { } finally { press.recycle(); release.recycle(); }
+                }
+            });
             postAndWait(new Runnable() {
                 @Override public void run() {
                     WebView view = webView;
@@ -347,12 +348,6 @@ final class DoubaoWorkClaim {
         }
 
         private void cleanup() {
-            try { cdp.close(); } catch (Throwable ignored) { }
-            postAndWait(new Runnable() {
-                @Override public void run() {
-                    try { WebView.setWebContentsDebuggingEnabled(false); } catch (Throwable ignored) { }
-                }
-            });
             final WebView view = webView;
             if (view == null) return;
             postAndWait(new Runnable() {
