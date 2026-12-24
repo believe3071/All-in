@@ -161,6 +161,8 @@ public class UsageLedger {
         public String err = "";
         public int tries = 1;
         public String ep = "";
+        /** Trae 内部通道：v3（llm_utils_chat）或 v5（/api/agent/v5/generate）；其它供应商为空。 */
+        public String channel = "";
         public String session = "";      // 会话标识（客户端 header 或 Anthropic metadata.user_id）
         // Empty requestId denotes an immutable legacy row. New attempts use ordinal 1+;
         // ordinal 0 is a terminal-only marker and never counts as an attempt.
@@ -1659,6 +1661,7 @@ public class UsageLedger {
                 o.put("requestId", r.requestId); o.put("attempt", r.attempt); o.put("terminal", r.terminal);
                 if (r.credentialId != null && !r.credentialId.isEmpty()) o.put("credentialId", r.credentialId);
                 if (r.accountId != null && !r.accountId.isEmpty()) o.put("accountId", r.accountId);
+                if (r.channel != null && !r.channel.isEmpty()) o.put("channel", r.channel);
                 o.put("usageSource", r.effectiveUsageSource());
                 o.put("outboundAt",r.outboundAt); o.put("queuedMs",r.queuedMs);
                 o.put("failureKind",r.failureKind); o.put("upstreamErrorCode",r.upstreamErrorCode); o.put("upstreamRetryAfter",r.upstreamRetryAfter);
@@ -1714,6 +1717,7 @@ public class UsageLedger {
             r.requestId = o.optString("requestId", "");
             r.credentialId = o.optString("credentialId", "");
             r.accountId = o.optString("accountId", "");
+            r.channel = o.optString("channel", "");
             r.outboundAt=o.optLong("outboundAt",0); r.queuedMs=o.optLong("queuedMs",0);
             r.failureKind=o.optString("failureKind",""); r.upstreamErrorCode=o.optString("upstreamErrorCode",""); r.upstreamRetryAfter=o.optString("upstreamRetryAfter","");
             r.failurePhase=o.optString("failurePhase",""); r.transportKind=o.optString("transportKind","");
@@ -1982,6 +1986,7 @@ public class UsageLedger {
                 o.put("requestId", r.requestId); o.put("attempt", r.attempt); o.put("terminal", r.isTerminal());
                 o.put("credentialId", r.credentialId); o.put("usageSource", r.effectiveUsageSource());
                 o.put("accountId", r.accountId);
+                if (r.channel != null && !r.channel.isEmpty()) o.put("channel", r.channel);
                 o.put("outboundAt",r.outboundAt); o.put("queuedMs",r.queuedMs);
                 putFailureMetadata(o, r);
                 o.put("cacheSource", r.cacheSource); o.put("reasoningSource", r.reasoningSource);
@@ -2602,6 +2607,7 @@ public class UsageLedger {
             o.put("model", r.model == null || r.model.isEmpty() ? r.req : r.model);
             o.put("provider", r.prov);
             o.put("accountId", r.accountId);
+            if (r.channel != null && !r.channel.isEmpty()) o.put("channel", r.channel);
             o.put("credentialId", r.credentialId);
             o.put("totalTokens", r.countedTokens());
             o.put("requestId", r.requestId); o.put("attempt", r.attempt); o.put("terminal", r.isTerminal());

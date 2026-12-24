@@ -30,13 +30,14 @@ public final class TraeDevice {
     private static byte[] parsePem(String s,String type) throws Exception { String h="-----BEGIN "+type+"-----",t="-----END "+type+"-----"; s=s.trim(); if(!s.startsWith(h)||!s.endsWith(t))throw new Exception("invalid PEM"); return unb64(s.substring(h.length(),s.length()-t.length())); }
     public static JSONObject create() throws Exception {
         KeyPairGenerator gen=KeyPairGenerator.getInstance("EC"); gen.initialize(new ECGenParameterSpec("secp256r1"),RNG); KeyPair p=gen.generateKeyPair();
-        StringBuilder id=new StringBuilder().append(1+RNG.nextInt(9)); for(int i=1;i<16;i++)id.append(RNG.nextInt(10));
-        JSONObject a=new JSONObject(); a.put("deviceId",id.toString()); a.put("machineId",randomHex(16)); a.put("devicePublicKey",pem("PUBLIC KEY",p.getPublic().getEncoded())); a.put("devicePrivateKey",pem("PRIVATE KEY",p.getPrivate().getEncoded())); return a;
+        StringBuilder id=new StringBuilder().append(1+RNG.nextInt(9)); for(int i=1;i<15;i++)id.append(RNG.nextInt(10));
+        JSONObject a=new JSONObject(); a.put("deviceId",id.toString()); a.put("machineId",randomHex(32)); a.put("devicePublicKey",pem("PUBLIC KEY",p.getPublic().getEncoded())); a.put("devicePrivateKey",pem("PRIVATE KEY",p.getPrivate().getEncoded())); return a;
     }
     public static PrivateKey privateKey(String pem) throws Exception { return KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(parsePem(pem,"PRIVATE KEY"))); }
     public static PublicKey publicKey(String pem) throws Exception { return KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(parsePem(pem,"PUBLIC KEY"))); }
     public static void validate(JSONObject a) throws Exception {
-        if(!a.optString("deviceId").matches("[1-9][0-9]{15}") || !a.optString("machineId").matches("[0-9a-f]{32}"))throw new Exception("invalid device identity");
+        // CN 新设备为 15 位 id + 64 hex machine；已存在的旧 16/32 账号仍可加载。
+        if(!a.optString("deviceId").matches("[1-9][0-9]{14,15}") || !a.optString("machineId").matches("[0-9a-f]{32}|[0-9a-f]{64}"))throw new Exception("invalid device identity");
         PrivateKey priv=privateKey(a.optString("devicePrivateKey")); PublicKey pub=publicKey(a.optString("devicePublicKey"));
         AlgorithmParameters params=AlgorithmParameters.getInstance("EC"); params.init(new ECGenParameterSpec("secp256r1")); ECParameterSpec expected=params.getParameterSpec(ECParameterSpec.class);
         if(!sameCurve(((java.security.interfaces.ECKey)priv).getParams(),expected) || !sameCurve(((java.security.interfaces.ECKey)pub).getParams(),expected))throw new Exception("invalid EC key");

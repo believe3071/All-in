@@ -21,11 +21,14 @@ final class AccountRoutingPolicy {
     }
     static final class Seat {
         final String ref, fingerprint;
-        Seat(String ref,String fingerprint){this.ref=ref;this.fingerprint=fingerprint;}
+        final int priority;
+        /** Higher numeric priority value means lower preference; Integer.MAX_VALUE is unset. */
+        Seat(String ref,String fingerprint){this(ref,fingerprint,Integer.MAX_VALUE);}
+        Seat(String ref,String fingerprint,int priority){this.ref=ref;this.fingerprint=fingerprint;this.priority=priority;}
     }
     AccountRoutingPolicy(){recent=new RecentUsageScheduler();}
     AccountRoutingPolicy(RecentUsageScheduler.Clock clock){recent=new RecentUsageScheduler(clock);}
-    static boolean valid(String mode){return "rotate".equals(mode)||"usage".equals(mode)||"pace".equals(mode);}
+    static boolean valid(String mode){return "rotate".equals(mode)||"usage".equals(mode)||"pace".equals(mode)||"priority".equals(mode);}
     static String mode(JSONObject provider){String m=provider==null?"rotate":provider.optString("accountRouting","rotate");return valid(m)?m:"rotate";}
     synchronized void observe(Seat seat,JSONObject allowance,long now){
         if(allowance==null){readings.remove(seat.ref);return;}
@@ -140,6 +143,11 @@ final class AccountRoutingPolicy {
     synchronized RecentUsageScheduler.Lease select(String mode,List<Seat> seats,String model,long now){
         if(seats.isEmpty())return null;
         List<String> all=new ArrayList<>(),ranked=new ArrayList<>();for(Seat s:seats)all.add(s.ref);
+        if("priority".equals(mode)){
+            int best=Integer.MAX_VALUE;for(Seat s:seats)best=Math.min(best,s.priority);
+            for(Seat s:seats)if(s.priority==best)ranked.add(s.ref);
+            return recent.pickAndReserve(ranked);
+        }
         if("pace".equals(mode)){
             double best=0;
             for(Seat s:seats){
@@ -172,6 +180,19 @@ final class AccountRoutingPolicy {
         if(seats==null||seats.isEmpty())return Collections.emptyList();
         List<String> all=new ArrayList<>();for(Seat s:seats)all.add(s.ref);
         if("rotate".equals(mode)||seats.size()<2)return all;
+        if("priority".equals(mode)){
+            final Map<String,Integer> priorities=new HashMap<>();for(Seat s:seats)priorities.put(s.ref,s.priority);
+            List<String> recentOrder=recent.order(all);
+            final Map<String,Integer> recentRank=new HashMap<>();
+            for(int i=0;i<recentOrder.size();i++)recentRank.put(recentOrder.get(i),i);
+            List<String> ordered=new ArrayList<>(all);
+            Collections.sort(ordered,(a,b)->{
+                int cmp=Integer.compare(priorities.getOrDefault(a,Integer.MAX_VALUE),priorities.getOrDefault(b,Integer.MAX_VALUE));
+                if(cmp!=0)return cmp;
+                return Integer.compare(recentRank.getOrDefault(a,Integer.MAX_VALUE),recentRank.getOrDefault(b,Integer.MAX_VALUE));
+            });
+            return ordered;
+        }
         List<String> recentOrder=recent.order(all);
         final Map<String,Integer> recentRank=new HashMap<>();
         for(int i=0;i<recentOrder.size();i++)recentRank.put(recentOrder.get(i),i);
@@ -216,6 +237,7 @@ final class AccountRoutingPolicy {
     }
     synchronized String basis(List<Seat> seats,String model,long now,String mode){
         if("rotate".equals(mode))return "requests";
+        if("priority".equals(mode))return "priority";
         if("pace".equals(mode))for(Seat s:seats)if(pressure(fresh(s,now),model,now)>0)return "expiry";
         boolean all=!seats.isEmpty();for(Seat s:seats)if(remainingPercent(fresh(s,now),model,now)==null)all=false;
         return all?"allowance":"recent_tokens";

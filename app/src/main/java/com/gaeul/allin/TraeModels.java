@@ -28,7 +28,7 @@ public final class TraeModels {
     private static boolean unauthorized(Exception e) { return e instanceof TraeAuth.Failure && "http_401".equals(((TraeAuth.Failure)e).code); }
     private static JSONArray groups(JSONObject r) { JSONArray a=r.optJSONArray("function_configs"); JSONObject data=r.optJSONObject("data"); return a!=null?a:data==null?null:data.optJSONArray("function_configs"); }
     public static JSONObject sync(JSONObject account, NetworkPolicy.Snapshot network, RequestContext request) throws Exception {
-        JSONObject body=new JSONObject().put("functions",new JSONArray(FUNCTIONS)).put("agent_type","").put("current_config_info",new JSONObject().put("config_name","").put("is_custom_model",false)).put("mode_type",0).put("access_type",0).put("ab_force_vids","").put("ab_autotest_advanced_mode",0).put("show_custom_model",true);
+        JSONObject body=new JSONObject().put("functions",new JSONArray(FUNCTIONS)).put("agent_type","").put("current_config_info",new JSONObject().put("config_name","").put("is_custom_model",false)).put("mode_type",0).put("access_type",0).put("ab_force_vids","").put("ab_autotest_advanced_mode",0);
         Exception last=null;
         try {
             JSONObject response=TraeAuth.modelRequest(account,BATCH_PATH,body,network,request); check(response);

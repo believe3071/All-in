@@ -6,6 +6,7 @@ public class TraeProtocolOfflineTest {
  static void check(boolean b,String why){if(!b)throw new AssertionError(why);}
  interface Run {void run() throws Exception;}
  static void fails(Run r)throws Exception{try{r.run();throw new AssertionError("expected failure");}catch(java.io.IOException expected){}}
+ static byte[] hex(String s){byte[] o=new byte[s.length()/2];for(int i=0;i<o.length;i++)o[i]=(byte)Integer.parseInt(s.substring(i*2,i*2+2),16);return o;}
  static JSONObject readPieces(JSONArray tools,String... pieces) throws Exception {
   TraeProtocol.Decoder d=new TraeProtocol.Decoder(tools,"m");StringBuilder text=new StringBuilder();JSONArray calls=new JSONArray(),finish=new JSONArray();String error=null;
   try{
@@ -29,7 +30,23 @@ public class TraeProtocolOfflineTest {
  }
  static String oneCall(JSONObject r,String name) throws Exception { check(r.isNull("error"),"no error: "+r.opt("error")); check(r.getString("text").isEmpty(),"no text reaches the answer: "+r.getString("text")); JSONArray calls=r.getJSONArray("calls"); check(calls.length()==1,"one call: "+calls); check(calls.getJSONArray(0).getString(0).equals(name),"named "+name+": "+calls); return calls.getJSONArray(0).getJSONObject(1).toString(); }
 
- public static void main(String[] args)throws Exception{
+public static void main(String[] args)throws Exception{
+  { // request-body encryption: AES-256-GCM, key = BASE_KEY with first 8 bytes XOR x-request-pin, aad = x-requested-at
+   String plain="{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"你好\"}]}],\"stream\":true}";
+   TraeBodyCrypto.Encrypted e=TraeBodyCrypto.encrypt(plain, 1797999999L);
+   check(e.requestPin.matches("[0-9a-f]{16}"),"pin is 16 hex");
+   check(e.requestedAt.equals("1797999999"),"requested-at is unix seconds");
+   check(!e.bodyBase64.contains("messages"),"wire body is ciphertext");
+   check(TraeBodyCrypto.decrypt(e.bodyBase64,e.requestPin,e.requestedAt).equals(plain),"round trip");
+   // known vector from the same derivation (python reference): fixed salt/nonce
+   byte[] key=TraeBodyCrypto.deriveKey(hex("6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955"),hex("0001020304050607"));
+   check(TraeDevice.hex(key).equals("6194f04fa0d136ffa4833de7db8dac37d148a084e7464a351ffa68585c16b955"),"derived key");
+   // a different pin or timestamp must not decrypt
+   TraeBodyCrypto.Encrypted e2=TraeBodyCrypto.encrypt(plain, 1797999999L);
+   boolean rejected=false;
+   try{TraeBodyCrypto.decrypt(e2.bodyBase64,e2.requestPin,"1798000000");}catch(Exception expected){rejected=true;}
+   check(rejected,"wrong aad is rejected");
+  }
   {JSONObject t=new JSONObject("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"r\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"name\":\"run\",\"content\":\"done\"}]}").put("tools",new JSONArray("[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\"}}}]"));
    JSONObject wire=TraeProtocol.request(t,"chat","m",100,"s",true,null);
    JSONObject history=t.getJSONArray("messages").getJSONObject(1);
@@ -171,6 +188,7 @@ public class TraeProtocolOfflineTest {
   JSONObject badChoice=new JSONObject(base.toString()).put("tools",tools).put("tool_choice",new JSONObject("{\"type\":\"function\",\"function\":{\"name\":\"run\",\"extra\":true}}"));fails(()->TraeProtocol.request(badChoice,"chat","m",100,"s",true,null));
   JSONObject badHistory=new JSONObject(req.toString());badHistory.getJSONArray("messages").getJSONObject(1).getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function").put("strict",true);fails(()->TraeProtocol.request(badHistory,"chat","m",100,"s",true,null));
   TraeProtocol.Decoder progress=new TraeProtocol.Decoder(tools,"m");check(progress.accept("queue","{\"position\":2}").isEmpty());fails(()->progress.accept("queue","{\"response\":\"lost\"}"));fails(()->progress.accept("mystery","{}"));
+  TraeProtocol.Decoder queue2=new TraeProtocol.Decoder(tools,"m");check(queue2.accept("queue_begin","{}").isEmpty());List<JSONObject> qchunks=queue2.accept("request_wait_in_queue","{\"position\":28,\"message\":\"Too many current requests.\"}");check(qchunks.size()==1&&qchunks.get(0).toString().contains("排队中：第 28 位"),"queue position is surfaced as a reasoning notice: "+qchunks);check(queue2.accept("request_wait_in_queue","{\"position\":27}").isEmpty(),"queue notice is throttled");check(queue2.accept("queue_end","{}").isEmpty());check(queue2.accept("output","{\"response\":\"2\"}").size()==1);check(queue2.accept("done","{}").size()==1);
   TraeProtocol.Decoder repeated=new TraeProtocol.Decoder(tools,"m");String deltaReason="{\"reasoning_content\":\"\",\"delta\":{\"reasoning\":\"abcdefgh\"}}";check(repeated.accept("output",deltaReason).size()==1);check(repeated.accept("output",deltaReason).size()==1);
   TraeProtocol.Decoder usage1=new TraeProtocol.Decoder(tools,"m");usage1.accept("token_usage","{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":30}}");check(usage1.usage.getInt("prompt_tokens")==100&&usage1.usage.getJSONObject("prompt_tokens_details").getInt("cached_tokens")==30&&!usage1.usage.has("cache_read_input_tokens"));
   TraeProtocol.Decoder usage2=new TraeProtocol.Decoder(tools,"m");usage2.accept("token_usage","{\"input_tokens\":100,\"output_tokens\":5,\"cache_read_input_tokens\":30}");check(usage2.usage.getInt("prompt_tokens")==130&&usage2.usage.getInt("cache_read_input_tokens")==30);fails(()->usage2.accept("token_usage","{\"prompt_tokens\":-1}"));fails(()->usage2.accept("token_usage","{\"prompt_tokens\":1.5}"));
@@ -345,6 +363,24 @@ public class TraeProtocolOfflineTest {
     List<JSONObject> fin=emptyNative.accept("done","{}");
     JSONObject fn=fin.get(0).getJSONArray("choices").getJSONObject(0).getJSONObject("delta").getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function");
     check("bash".equals(fn.getString("name"))&&"{}".equals(fn.getString("arguments")),"native empty args and case normalization: "+fn);
+  }
+
+  // A native tool call whose name the request never declared no longer kills the stream: it is
+  // passed through under its own name (the client may answer it) and the name is still logged.
+  {
+    java.util.List<String> logs=new ArrayList<>();
+    java.util.function.Consumer<String> prev=GatewayServer.diagnosticLogHook;
+    GatewayServer.diagnosticLogHook=logs::add;
+    try{
+      TraeProtocol.Decoder unknownNative=new TraeProtocol.Decoder(xmlTools,"m");
+      unknownNative.accept("output","{\"tool_calls\":[{\"id\":\"call_unknown\",\"function\":{\"name\":\"no_such_tool\",\"arguments\":\"{}\"}}]}");
+      List<JSONObject> fin=unknownNative.accept("done","{}");
+      JSONObject fn=fin.get(0).getJSONArray("choices").getJSONObject(0).getJSONObject("delta").getJSONArray("tool_calls").getJSONObject(0).getJSONObject("function");
+      check("no_such_tool".equals(fn.getString("name"))&&"{}".equals(fn.getString("arguments")),"unknown native tool name passes through: "+fn);
+      boolean loggedSeen=false;
+      for(String line:logs) if(line.contains("unknown tool name: no_such_tool")) loggedSeen=true;
+      check(loggedSeen,"unknown tool name is logged: "+logs);
+    } finally { GatewayServer.diagnosticLogHook=prev; }
   }
 
   // Standard OpenAI Agent request fields accepted cleanly without 400.

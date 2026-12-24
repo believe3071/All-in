@@ -17353,7 +17353,7 @@ async function removeCustomProvider(id) {
       if (!hasCard && !hasCommercial && !ACCOUNT_FILE_PROVIDERS.has(p.id)) { const note = document.createElement('p'); note.textContent = '当前未提供该类型配置入口'; info.appendChild(note); }
     }
     const accountRoutingExpanded = new Set();
-    const ACCOUNT_ROUTING_MODES = {rotate:'轮流使用',usage:'用量均衡',pace:'到期优先'};
+    const ACCOUNT_ROUTING_MODES = {rotate:'轮流使用',usage:'用量均衡',pace:'到期优先',priority:'按优先级'};
     function renderAccountRouting(container, provider) {
       const area = document.createElement('details'); area.className = 'account-routing-settings'; area.style.cssText = 'margin:14px 0;padding:12px;border:1px solid var(--card-border);border-radius:14px;';
       if (area.dataset) area.dataset.providerId = provider.id;
@@ -17367,7 +17367,7 @@ async function removeCustomProvider(id) {
         button.onclick = () => saveAccountRouting(provider.id,value); options.appendChild(button);
       }); area.appendChild(options);
       const help = document.createElement('p'); help.style.cssText = 'font-size:.76rem;line-height:1.7;color:var(--text-muted);margin:0;';
-      help.textContent = '新对话按所选策略分配，成功后在同一会话内优先沿用；限流或失效时自动切换。由于单次耗额不同，不能保证积分严格等额（仅对当前供应商生效）。'; area.appendChild(help);
+      help.textContent = '新对话按所选策略分配，成功后在同一会话内优先沿用；限流或失效时自动切换。按优先级时账号菜单可设 1–999 级（1 最高，未设为最低），高级不可用时自动切下一级。由于单次耗额不同，不能保证积分严格等额（仅对当前供应商生效）。'; area.appendChild(help);
       const basisCache = renderAccountRouting._basisCache || (renderAccountRouting._basisCache = new Map());
       const cachedBasis = area.open ? basisCache.get(provider.id) : null;
       const previousBasis = cachedBasis && cachedBasis.mode === mode ? cachedBasis.text.replace('当前依据：', '上次依据（刷新中）：') : '';
@@ -17381,7 +17381,7 @@ async function removeCustomProvider(id) {
         try { const response = await fetch(API_BASE + '/api/providers/account-routing?provider=' + encodeURIComponent(provider.id)); const data = await response.json();
           if (seq !== basisSeq || !area.isConnected || !area.open) return;
           if (!response.ok || !data || data.ok !== true || data.providerId !== provider.id || data.mode !== mode) throw new Error('invalid routing basis');
-          const names = {requests:'按请求轮流',allowance:'新鲜的账号额度比例',expiry:'已确认的到期／重置数据',recent_tokens:'近期可信 Token 与在途负载（额度或到期数据不足，已回退）'};
+          const names = {requests:'按请求轮流',allowance:'新鲜的账号额度比例',expiry:'已确认的到期／重置数据',recent_tokens:'近期可信 Token 与在途负载（额度或到期数据不足，已回退）',priority:'账号优先级（数字越小越优先）'};
           const text = '当前依据：' + (names[data.basis] || '尚不可用') + (data.model ? ' · 参考模型：' + data.model : '') + '。部分供应商首次调用后才取得额度；本机负载在重启后重置。';
           basisCache.set(provider.id, {mode, text});
           status.textContent = text;
@@ -23270,7 +23270,7 @@ async function removeCustomProvider(id) {
         const busy = typeof providerWrites !== 'undefined' && (providerWrites.has(pid) || providerUnknown.has(pid));
         const agDisabledSnap = pid === 'antigravity'
           ? [antigravityDisabledMap, Array.from(antigravityDisabledClearing)] : null;
-        const sig = JSON.stringify([pid, accs.map(a => [a.id, typeof accountDisplayInfo === 'function' ? accountDisplayInfo(a) : a.name, a.addedAt, !!a.off, a.enabled !== false, a.site, cardAccountAllowanceText(pid, a)]), busy, billingUpdated, agDisabledSnap]);
+        const sig = JSON.stringify([pid, accs.map(a => [a.id, typeof accountDisplayInfo === 'function' ? accountDisplayInfo(a) : a.name, a.addedAt, !!a.off, a.enabled !== false, a.site, a.priority || 0, cardAccountAllowanceText(pid, a)]), busy, billingUpdated, agDisabledSnap]);
         if (listEl.dataset.poolSig === sig) return;
         listEl.dataset.poolSig = sig;
         if (typeof glassSwitches !== 'undefined') {
@@ -23363,6 +23363,7 @@ async function removeCustomProvider(id) {
             const dt = new Date(acc.addedAt);
             if (!isNaN(dt.getTime())) parts.push(dt.toLocaleDateString());
           }
+          if (Number.isInteger(acc.priority)) parts.push('优先级 ' + acc.priority);
           meta.textContent = parts.join(' · ');
           if (relogin) top.appendChild(catPawReloginButton(acc.id));
           info.appendChild(meta);
@@ -23393,13 +23394,19 @@ async function removeCustomProvider(id) {
           noteAction.textContent = '修改备注';
           noteAction.disabled = !acc.id || busy;
           noteAction.onclick = () => { if (typeof closeAccountActions === 'function') closeAccountActions(); manageProviderAccounts(pid); };
+          const priorityAction = document.createElement('button');
+          priorityAction.type = 'button';
+          priorityAction.className = 'btn btn-outline';
+          priorityAction.textContent = '设置优先级';
+          priorityAction.disabled = !acc.id || busy;
+          priorityAction.onclick = () => { if (typeof closeAccountActions === 'function') closeAccountActions(); editAccountPriority(pid, acc.id); };
           const removeAction = document.createElement('button');
           removeAction.type = 'button';
           removeAction.className = 'btn btn-outline account-remove-button';
           removeAction.textContent = '移除账号';
           removeAction.disabled = !acc.id || busy;
           removeAction.onclick = () => { if (typeof closeAccountActions === 'function') closeAccountActions(); removeProviderAccount(pid, acc.id); };
-          menuPanel.append(noteAction, removeAction);
+          menuPanel.append(noteAction, priorityAction, removeAction);
           controls.append(moreBtn, menuPanel);
           if (typeof bindAccountActions === 'function') bindAccountActions(moreBtn, menuPanel);
 
@@ -24183,7 +24190,7 @@ async function removeCustomProvider(id) {
       const agClearing = typeof antigravityDisabledClearing !== 'undefined' ? antigravityDisabledClearing : null;
       const agModalSnap = providerId === 'antigravity' && agMap
         ? [agMap, agClearing ? Array.from(agClearing) : []] : null;
-      const signature = JSON.stringify([providerId, accs.map(account => [account.id, accountDisplayInfo(account), account.addedAt, !!account.off, account.enabled !== false]), providerWrites.has(providerId), providerUnknown.has(providerId), agModalSnap]);
+      const signature = JSON.stringify([providerId, accs.map(account => [account.id, accountDisplayInfo(account), account.addedAt, !!account.off, account.enabled !== false, account.priority || 0]), providerWrites.has(providerId), providerUnknown.has(providerId), agModalSnap]);
       if (accountModalSignature === signature) return;
       accountModalSignature = signature;
       const title = document.getElementById('acc-modal-title'), subtitle = document.getElementById('acc-modal-subtitle'), clearBtn = document.getElementById('acc-modal-clear-btn');
@@ -24233,12 +24240,27 @@ async function removeCustomProvider(id) {
         const actions = document.createElement('div');
         actions.className = 'account-action-popover';
         const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'btn btn-outline account-note-button'; edit.textContent = '备注'; edit.style.cssText = 'font-size:.74rem;padding:6px 12px;border-radius:16px;'; edit.disabled = !acc.id || providerWrites.has(providerId); edit.onclick = () => { closeAccountActions(); editAccountLabel(providerId,acc.id,item); }; actions.appendChild(edit);
+        const prio = document.createElement('button'); prio.type = 'button'; prio.className = 'btn btn-outline'; prio.textContent = '优先级' + (Number.isInteger(acc.priority) ? ' ' + acc.priority : ''); prio.style.cssText = 'font-size:.74rem;padding:6px 12px;border-radius:16px;'; prio.disabled = !acc.id || providerWrites.has(providerId); prio.onclick = () => { closeAccountActions(); editAccountPriority(providerId,acc.id); }; actions.appendChild(prio);
         const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn btn-outline account-remove-button'; remove.textContent = '移除'; remove.style.cssText = 'color:#ef4444;border-color:rgba(239,68,68,.3);background:rgba(239,68,68,.06);font-size:.74rem;padding:6px 12px;border-radius:16px;'; remove.disabled = !acc.id || providerWrites.has(providerId); remove.onclick = () => { closeAccountActions(); return removeProviderAccount(providerId,acc.id); }; actions.appendChild(remove); item.appendChild(actions);
         item.appendChild(trigger);
         bindAccountActions(trigger, actions);
         if (['raccoon','loomy'].includes(providerId) && acc.id && !disabled) addAccountOperations(item,providerId,acc.id);
         listEl.appendChild(item);
       });
+    }
+
+    async function editAccountPriority(providerId, accId) {
+      const prov = (appConfig.providers || []).find(p => p.id === providerId);
+      const acc = prov && (prov.accounts || []).find(a => a.id === accId);
+      if (!acc) return;
+      const identity = accountDisplayInfo(acc);
+      const current = Number.isInteger(acc.priority) ? String(acc.priority) : '';
+      const raw = prompt('账号路由优先级：1 为最高，数字越大越低；高级不可用时自动切下一级。\n留空则取消优先级（按最低处理）。\n\n' + identity.primary, current);
+      if (raw === null) return;
+      const val = raw.trim();
+      if (val && !/^[1-9][0-9]{0,2}$/.test(val)) { showToast('优先级需为 1–999 的整数，或留空清除'); return; }
+      const priority = val ? Number(val) : null;
+      await mutateProviderAccount(providerId, 'priority', {id: accId, priority: priority}, priority ? ('优先级已设为 ' + priority + '：' + identity.primary) : ('已清除优先级：' + identity.primary));
     }
 
     function editAccountLabel(providerId, accId, item) {
@@ -24416,7 +24438,7 @@ async function removeCustomProvider(id) {
         });
         const data = await res.json();
         if (!res.ok || !data || data.ok !== true) { showToast(res.status === 409 ? '账号状态已变化，请核对最新列表后重试' : (action === 'enabled' ? '账号状态未更新，请刷新列表核对' : '操作未完成，原账号不会因失败提示而被当作已移除')); return false; }
-        if (data.providerId !== providerId || (action === 'remove' && typeof data.removed !== 'boolean') || ((action === 'label' || action === 'enabled') && data.id !== payload.id) || (action === 'enabled' && typeof data.enabled !== 'boolean')) { showToast('操作结果未确认，请刷新列表核对'); return false; }
+        if (data.providerId !== providerId || (action === 'remove' && typeof data.removed !== 'boolean') || ((action === 'label' || action === 'enabled' || action === 'priority') && data.id !== payload.id) || (action === 'enabled' && typeof data.enabled !== 'boolean')) { showToast('操作结果未确认，请刷新列表核对'); return false; }
         acknowledgeProviderToken(providerId,data.stateToken);
         if (typeof providerBillingCache !== 'undefined') delete providerBillingCache[providerId];
         for (const account of homeQuotaAccounts()) if (account.provider === providerId) homeQuotaCache.delete(account.key);
@@ -24435,6 +24457,13 @@ async function removeCustomProvider(id) {
           if (acc) {
             acc.enabled = data.enabled;
             delete acc.off;
+          }
+        }
+        if (action === 'priority') {
+          const provider = (appConfig.providers || []).find(p => p.id === providerId);
+          const acc = provider && Array.isArray(provider.accounts) ? provider.accounts.find(a => a && a.id === payload.id) : null;
+          if (acc) {
+            if (data.priority == null) delete acc.priority; else acc.priority = data.priority;
           }
         }
         showToast(action === 'remove' && !data.removed ? (payload.id === 'all' ? '当前没有可清空的账号，列表已刷新' : '该账号已不在池中，列表已刷新') : successText);

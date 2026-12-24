@@ -15,6 +15,10 @@ import java.util.concurrent.*;
 public final class TraeAuth {
     public static final String AUTH_HOST="https://api.trae.cn", MODEL_HOST="https://trae-api-cn.mchost.guru";
     private static final String PATH="/trae/api/v3/oauth/ExchangeToken", BRAND="ASUS TUF Gaming A15 FA507RM_FA507RM";
+    // The CN model gateway (llm_utils_chat) rejects requests whose User-Agent is the Android
+    // HttpURLConnection default (Dalvik/...) with 429/4011; the official desktop clients send these.
+    static final String SOLO_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TRAE-SOLO-CN/0.1.69 Chrome/120.0.6099.291 Electron/28.2.10 Safari/537.36";
+    static final String IDE_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TRAE-CN/3.4.30 Chrome/120.0.6099.291 Electron/28.2.10 Safari/537.36";
     private static final int MAX=2*1024*1024;
     // Batch replies include prompt and capability data repeated across functions.
     private static final int MAX_BATCH_CATALOG=4*1024*1024;
@@ -104,6 +108,7 @@ public final class TraeAuth {
     static Map<String,String> headers(JSONObject a,boolean ide) {
         String version=ide?"3.4.30":"0.1.69", code=ide?"20261201":"20260917";
         Map<String,String> h=new LinkedHashMap<>(); String token=a.optString("token","");
+        h.put("User-Agent",ide?IDE_UA:SOLO_UA);
         h.put("Content-Type","application/json"); h.put("Authorization","Cloud-IDE-JWT "+token); h.put("X-Cloudide-Token",token); h.put("x-ide-token",token);
         h.put("x-uid",a.optString("uid","")); h.put("x-app-id","6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"); h.put("x-device-id",a.optString("deviceId","")); h.put("x-machine-id",a.optString("machineId","")); h.put("x-request-id",UUID.randomUUID().toString());
         h.put("x-app-version",version); h.put("x-app-version-code",code); h.put("x-ide-version",version); h.put("x-ide-version-code",code); h.put("x-ide-version-type","stable"); h.put("x-device-cpu","AMD"); h.put("x-device-brand",BRAND); h.put("x-device-type","windows"); h.put("x-os-version","Windows 10"); h.put("x-system-type","Windows"); return h;
@@ -323,12 +328,25 @@ public final class TraeAuth {
         Response r=http(MODEL_HOST+path,"POST",body==null?new JSONObject():body,headers,network,ctx,deadline,batch?MAX_BATCH_CATALOG:MAX); if(r.status<200||r.status>=300)throw new Failure("http_"+r.status); if(r.json==null)throw new Failure("invalid_response"); return r.json;
     }
     static String ugDevice(JSONObject a) throws Exception { String id=a.optString("deviceId",""); if(id.matches("[0-9]{15}"))return id; String uid=a.optString("uid",""); if(id.isEmpty()&&uid.isEmpty())throw new Failure("invalid_device"); byte[] d=MessageDigest.getInstance("SHA-256").digest(("trae-cn-device\0"+id+"\0"+uid).getBytes(StandardCharsets.UTF_8)); byte[] first=Arrays.copyOf(d,15); return new BigInteger(1,first).mod(new BigInteger("900000000000000")).add(new BigInteger("100000000000000")).toString(); }
+    /** 旧版 16 位 id + 32 hex machine 的账号；TRAE CN 聊天常见 4011，需使用独立的 15/64 聊天设备。 */
+    static boolean legacyDevice(JSONObject a) {
+        return a!=null && a.optString("deviceId","").matches("[1-9][0-9]{15}")
+                && a.optString("machineId","").matches("[0-9a-fA-F]{32}");
+    }
+    static JSONObject chatDevice(JSONObject a) throws Exception {
+        if(!legacyDevice(a))return a;
+        JSONObject out=copy(a);
+        out.put("deviceId",ugDevice(a));
+        byte[] d=MessageDigest.getInstance("SHA-256").digest(("trae-cn-machine\0"+a.optString("machineId","")+"\0"+a.optString("uid","")).getBytes(StandardCharsets.UTF_8));
+        out.put("machineId",TraeDevice.hex(d));
+        return out;
+    }
     private static Map<String,String> ugHeaders(JSONObject a) throws Exception {
         Map<String,String> h=new LinkedHashMap<>();
         h.put("Content-Type","application/json");
         h.put("Accept","application/json");
         h.put("Authorization","Cloud-IDE-JWT "+a.optString("token",""));
-        h.put("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) TRAE-SOLO-CN/0.1.69 Chrome/120.0.6099.291 Electron/28.2.10 Safari/537.36");
+        h.put("User-Agent",SOLO_UA);
         h.put("x-device-id",ugDevice(a));
         h.put("x-device-brand",BRAND);
         h.put("x-device-type","Windows");

@@ -23,6 +23,50 @@ public final class TraeStream extends InputStream {
 
     void settleWith(java.util.function.Function<JSONObject,JSONObject> settlement) {this.settlement=settlement;}
     private int held = -1;
+    private long queueBudgetMs, queueDeadline, firstByteDeadline;
+    /** A Trae queue event starts this budget: 0 disables the queue deadline. */
+    public void queueBudget(long ms) { queueBudgetMs = ms; }
+    /** v5 streams carry no queue events: abort when no byte arrives within ms (0 = no limit). */
+    public void firstByteBudget(long ms) { if (ms > 0) firstByteDeadline = System.currentTimeMillis() + ms; }
+    /** Upstream kept this turn queued past the budget: the caller may re-route to another account. */
+    public static final class QueueTimeout extends IOException {
+        public QueueTimeout() { super("Trae queue budget expired"); }
+    }
+
+    /** True while the upstream has only sent queue events for this attempt (no answer token yet). */
+    public boolean queueWaiting() { return decoder.queueWaiting; }
+
+    /**
+     * Holds a queued attempt for at most budgetMs. Queue notices stay buffered for the client;
+     * returns true as soon as the answer starts. False means the queue outlived the budget.
+     */
+    public boolean awaitQueueStart(long budgetMs) throws IOException {
+        if (!decoder.queueWaiting) return true;
+        long end = System.currentTimeMillis() + Math.max(0L, budgetMs);
+        java.io.ByteArrayOutputStream held = new java.io.ByteArrayOutputStream();
+        if (pending.length > offset) held.write(pending, offset, pending.length - offset);
+        pending = new byte[0]; offset = 0;
+        while (decoder.queueWaiting && !done && !decoder.terminal) {
+            long left = end - System.currentTimeMillis();
+            if (left <= 0) break;
+            if (!reader.ready()) {
+                // 排队期间上游可能长期不发任何事件：不能阻塞在 read() 上，改轮询 ready() 到点就停。
+                try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+                continue;
+            }
+            check();
+            fill();
+            if (pending.length > 0 && decoder.queueWaiting) { held.write(pending, 0, pending.length); pending = new byte[0]; offset = 0; }
+        }
+        boolean started = !decoder.queueWaiting;
+        if (started && held.size() > 0) {
+            byte[] h = held.toByteArray(), all = new byte[h.length + pending.length];
+            System.arraycopy(h, 0, all, 0, h.length);
+            System.arraycopy(pending, 0, all, h.length, pending.length);
+            pending = all; offset = 0;
+        }
+        return started;
+    }
 
     public TraeStream(InputStream upstream, JSONArray tools, String model, RequestContext request, UsageSink sink) {
         this(upstream,tools,model,request,sink,0);
@@ -42,7 +86,26 @@ public final class TraeStream extends InputStream {
         this.request = request; this.sink = sink;
     }
     private void check() throws IOException { if (request != null) request.check(); }
-    private int next() throws IOException { int c; if (held >= 0) { c=held; held=-1; } else { try { c=reader.read(); } catch (IOException ex) { throw new IOException("Trae 上游读取失败"); } } return c; }
+    private int next() throws IOException {
+        if (firstByteDeadline > 0) {
+            // v5 的 EventStream 不发 queue 事件：首次出字前都按排队算，到点就抛 QueueTimeout。
+            while (!reader.ready()) {
+                long left = firstByteDeadline - System.currentTimeMillis();
+                if (left <= 0) throw new QueueTimeout();
+                try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException(ie); }
+            }
+            firstByteDeadline = 0;
+        } else if (queueDeadline > 0 && decoder.queueWaiting) {
+            // 排队期间上游可能只发 queue_begin（不发 position），或者长时间静默。不能阻塞在 read() 上：
+            // 到点就抛 QueueTimeout，让上层按优先度换号。
+            while (!reader.ready()) {
+                long left = queueDeadline - System.currentTimeMillis();
+                if (left <= 0) throw new QueueTimeout();
+                try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw new IOException(ie); }
+            }
+        }
+        int c; if (held >= 0) { c=held; held=-1; } else { try { c=reader.read(); } catch (java.net.SocketTimeoutException stalled) { throw stalled; } catch (IOException ex) { throw new IOException("Trae 上游读取失败"); } } return c;
+    }
     private String line() throws IOException {
         StringBuilder s=new StringBuilder();
         while (true) {
@@ -79,6 +142,8 @@ public final class TraeStream extends InputStream {
                     if(e instanceof String)event=(String)e;
                 }
                 List<JSONObject> chunks=decoder.accept(event,body);
+                if (decoder.queueWaiting) { if (queueDeadline == 0 && queueBudgetMs > 0) queueDeadline = System.currentTimeMillis() + queueBudgetMs; }
+                else queueDeadline = 0;
                 if(decoder.usage!=null && decoder.usage!=lastUsage) { lastUsage=decoder.usage; if(sink!=null)sink.accept(lastUsage); }
                 ByteArrayOutputStream out=new ByteArrayOutputStream();
                 if (structured != null) chunks = structured.accept(chunks);
@@ -91,7 +156,7 @@ public final class TraeStream extends InputStream {
                     if(lastUsage!=null) { JSONObject usageChunk=new JSONObject().put("id",decoder.chunkId()).put("object","chat.completion.chunk").put("created",decoder.createdAt()).put("model",decoder.modelName()).put("choices",new JSONArray()).put("usage",lastUsage); out.write(("data: "+usageChunk.toString()+"\n\n").getBytes(StandardCharsets.UTF_8)); } out.write("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8)); done=true; }
                 pending=out.toByteArray(); offset=0;
                 if(pending.length==0) { skipped+=frameSize; if(skipped>TOTAL_LIMIT)throw new IOException("Trae 流缺少有效数据"); } else skipped=0;
-            } catch (TraeProtocol.UpstreamError | TraeResponseFormat.InvalidOutput ex) { throw ex; } catch (Exception ex) {
+            } catch (TraeProtocol.UpstreamError | TraeResponseFormat.InvalidOutput | QueueTimeout ex) { throw ex; } catch (Exception ex) {
                 String d = ex.getMessage();
                 String safe = (d != null && d.startsWith("Trae protocol:"))
                         ? d.replaceAll("[^A-Za-z0-9 _.:/-]", "?").substring(0, Math.min(120, d.length()))

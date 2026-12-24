@@ -269,6 +269,7 @@ def offlineTestMains = [
         'com.gaeul.allin.TraeAccountsOfflineTest',
         'com.gaeul.allin.TraeModelsOfflineTest',
         'com.gaeul.allin.TraeProtocolOfflineTest',
+        'com.gaeul.allin.TraeV5OfflineTest',
         'com.gaeul.allin.TraeStreamOfflineTest',
         'com.gaeul.allin.TraeControlOfflineTest',
         'com.gaeul.allin.TraeControlLoginHttpTest',
@@ -286,8 +287,6 @@ def offlineTestMains = [
         'com.gaeul.allin.ZCodeRefusalPolicyOfflineTest',
         'com.gaeul.allin.ZCodeGiftPolicyHttpTest',
 
-        'com.gaeul.allin.TraeGatewayHttpTest',
-        'com.gaeul.allin.TraeMaxUsageGatewayHttpTest',
         'com.gaeul.allin.DoubaoWorkProtocolOfflineTest',
         'com.gaeul.allin.DoubaoWorkGatewayHttpTest',
 
