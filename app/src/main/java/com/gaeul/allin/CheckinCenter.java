@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Daily per-account check-ins. Durable intent precedes a claim; unknown claims are never replayed that day. */
 final class CheckinCenter implements AutoCloseable {
-    static final List<String> SUPPORTED = Collections.unmodifiableList(Arrays.asList("workbuddy", "workbuddy-ai", "minimax-code", "raccoon", "loomy", "trae-cn", "zcode", QoderCheckin.PROVIDER));
+    static final List<String> SUPPORTED = Collections.unmodifiableList(Arrays.asList("workbuddy", "workbuddy-ai", "minimax-code", "raccoon", "loomy", "trae-cn", "zcode", "doubao-work", QoderCheckin.PROVIDER));
     interface Host {
         Object lock(); JSONObject config(); boolean save(JSONObject next); boolean retired();
         default long accountEpoch(String provider,String id){return 0;}
@@ -92,6 +92,7 @@ final class CheckinCenter implements AutoCloseable {
         if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.eligible(a);
         if("workbuddy".equals(provider)||"workbuddy-ai".equals(provider))return WorkBuddyCheckin.eligible(provider,a);
         if("minimax-code".equals(provider))return !a.optString("access",a.optString("token","")).isEmpty();
+        if("doubao-work".equals(provider))return !a.optString("cookie",a.optString("token","")).isEmpty();
         if("zcode".equals(provider))return !a.optString("jwt",a.optString("giftJwt","")).isEmpty();
         return !a.optString("token",a.optString("access","")).isEmpty();
     }

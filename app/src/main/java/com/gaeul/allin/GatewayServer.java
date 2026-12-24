@@ -4100,6 +4100,9 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject fresh=ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN);
                 return WorkBuddyCheckin.checkin(provider,fresh,this::openVendorConnection);
             }
+            if("doubao-work".equals(provider)) {
+                return DoubaoWorkCheckin.claim(account,context,doubaoWorkFactory(),doubaoWorkOrigin(),null);
+            }
             if("raccoon".equals(provider)) {
                 JSONObject fresh;
                 JSONObject result;
@@ -4192,6 +4195,7 @@ public class GatewayServer extends NanoHTTPD {
             if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.status(account,System.currentTimeMillis(),this::openVendorConnection);
             if(isWorkBuddyProvider(provider))return WorkBuddyCheckin.status(provider,ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN),this::openVendorConnection);
             if("raccoon".equals(provider)){JSONObject fresh=ensureRaccoonToken(id,null,0);if(fresh==null)throw new IOException("account unavailable");return raccoonApi(id,storedAccess(fresh)).checkinStatus(System.currentTimeMillis());}
+            if("doubao-work".equals(provider))return DoubaoWorkCheckin.status(account,doubaoWorkFactory(),doubaoWorkOrigin(),null);
             if("trae-cn".equals(provider)){
                 JSONObject r=traeControl().api("/api/trae/checkin-status",Collections.singletonMap("accountId",id),new JSONObject()),status=r.optJSONObject("status");
                 if(status!=null&&status.opt("checked_in") instanceof Boolean)return new JSONObject().put("verified",true).put("outcome",status.optBoolean("checked_in")?"done":"not_checked").put("message",status.optBoolean("checked_in")?"今日已签到，无需重复签到":"今日尚未签到");

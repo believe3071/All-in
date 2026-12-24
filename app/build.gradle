@@ -148,6 +148,8 @@ def offlineTestMains = [
         'com.gaeul.allin.LoomyImagePolicyOfflineTest',
         'com.gaeul.allin.LoomyInferenceGatewayHttpTest',
         'com.gaeul.allin.RaccoonAccountServiceOfflineTest',
+        'com.gaeul.allin.QoderDailyPortOfflineTest',
+        'com.gaeul.allin.DoubaoWorkCheckinOfflineTest',
         'com.gaeul.allin.RaccoonAuthorizationFlowOfflineTest',
         'com.gaeul.allin.RaccoonLoginProtocolOfflineTest',
         'com.gaeul.allin.RaccoonRefreshPolicyOfflineTest',
