@@ -113,6 +113,7 @@ final class DoubaoWorkClaim {
         final Object lock = new Object();
         final Handler main;
         final Bridge bridge = new Bridge(lock);
+        final DoubaoWorkCdp cdp = new DoubaoWorkCdp();
         volatile WebView webView;
         WindowManager windowManager;
         boolean overlay;
@@ -214,6 +215,7 @@ final class DoubaoWorkClaim {
 
         private boolean create() {
             try {
+                try { WebView.setWebContentsDebuggingEnabled(true); } catch (Throwable ignored) { }
                 WebView view = new WebView(context);
                 WebSettings settings = view.getSettings();
                 settings.setJavaScriptEnabled(true);
@@ -321,66 +323,17 @@ final class DoubaoWorkClaim {
          * view.getScale()（宽视口下不等于 devicePixelRatio）换算并减去滚动偏移；
          * DOWN 与 UP 必须留出真实时间间隔，否则手势识别器会丢弃这次点击。
          */
+        /** 用 CDP Input.dispatchMouseEvent 直接向内核查送桌面鼠标移动+点击（CSS 像素坐标，isTrusted=true）。 */
         private void performTap(JSONObject tap, long id) {
-            final double cssX = tap.optDouble("x", -1);
-            final double cssY = tap.optDouble("y", -1);
-            if (!(cssX >= 0) || !(cssY >= 0) || cssX > 20000 || cssY > 50000) { ackTap(id); return; }
-            final float[] xy = new float[2];
-            final long[] downAt = {0L};
-            final boolean[] ok = {false, false};
-            postAndWait(new Runnable() {
-                @Override public void run() {
-                    WebView view = webView;
-                    if (view == null) return;
-                    float scale = view.getScale();
-                    if (!(scale > 0) || scale > 8) scale = (float) tap.optDouble("dpr", 1);
-                    if (!(scale > 0) || scale > 8) scale = 1f;
-                    float x = (float) (cssX * scale) - view.getScrollX();
-                    float y = (float) (cssY * scale) - view.getScrollY();
-                    xy[0] = x; xy[1] = y;
-                    downAt[0] = SystemClock.uptimeMillis();
-                    // 桌面活动风控（bdms 采集 moveList/clickList）期望鼠标轨迹而非触摸屏点击：
-                    // 先派发鼠标移动序列，再用鼠标按键按下。
-                    long t0 = downAt[0];
-                    dispatchMouse(view, MotionEvent.ACTION_HOVER_MOVE, x - 60, y - 30, t0 - 60, t0 - 60);
-                    dispatchMouse(view, MotionEvent.ACTION_HOVER_MOVE, x - 25, y - 12, t0 - 40, t0 - 40);
-                    dispatchMouse(view, MotionEvent.ACTION_HOVER_MOVE, x, y, t0 - 20, t0 - 20);
-                    ok[0] = dispatchMouse(view, MotionEvent.ACTION_DOWN, x, y, t0, t0);
-                    try {
-                        android.util.Log.d("AllInDoubao", "tap down id=" + id + " scale=" + scale
-                                + " view=" + view.getWidth() + "x" + view.getHeight()
-                                + " xy=" + x + "," + y + " ok=" + ok[0]);
-                    } catch (Throwable ignored) { }
-                }
-            });
-            sleep(130);
-            postAndWait(new Runnable() {
-                @Override public void run() {
-                    WebView view = webView;
-                    if (view == null) return;
-                    long now = SystemClock.uptimeMillis();
-                    long dt = downAt[0] > 0 ? downAt[0] : now - 120;
-                    ok[1] = dispatchMouse(view, MotionEvent.ACTION_UP, xy[0], xy[1], dt, now);
-                    try { android.util.Log.d("AllInDoubao", "tap up id=" + id + " ok=" + ok[1]); } catch (Throwable ignored) { }
-                }
-            });
+            double cssX = tap.optDouble("x", -1);
+            double cssY = tap.optDouble("y", -1);
+            boolean ok = false;
+            if (cssX >= 0 && cssY >= 0 && cssX <= 5000 && cssY <= 20000) {
+                if (cdp.ensureConnected(android.os.Process.myPid())) ok = cdp.mouseClick(cssX, cssY);
+                else ok = false;
+            }
+            try { android.util.Log.d("AllInDoubao", "host tap result id=" + id + " ok=" + ok); } catch (Throwable ignored) { }
             ackTap(id);
-        }
-
-        private boolean dispatchMouse(WebView view, int action, float x, float y, long downTime, long eventTime) {
-            android.view.MotionEvent.PointerProperties[] props = new android.view.MotionEvent.PointerProperties[1];
-            props[0] = new android.view.MotionEvent.PointerProperties();
-            props[0].id = 0;
-            props[0].toolType = android.view.MotionEvent.TOOL_TYPE_MOUSE;
-            android.view.MotionEvent.PointerCoords[] coords = new android.view.MotionEvent.PointerCoords[1];
-            coords[0] = new android.view.MotionEvent.PointerCoords();
-            coords[0].x = x; coords[0].y = y; coords[0].pressure = 1f; coords[0].size = 1f;
-            boolean isDown = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP;
-            MotionEvent ev = MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0,
-                    isDown ? MotionEvent.BUTTON_PRIMARY : 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
-            try {
-                return action == MotionEvent.ACTION_HOVER_MOVE ? view.dispatchGenericMotionEvent(ev) : view.dispatchTouchEvent(ev);
-            } catch (Throwable ignored) { return false; } finally { ev.recycle(); }
         }
 
         private void ackTap(final long id) {
@@ -394,6 +347,12 @@ final class DoubaoWorkClaim {
         }
 
         private void cleanup() {
+            try { cdp.close(); } catch (Throwable ignored) { }
+            postAndWait(new Runnable() {
+                @Override public void run() {
+                    try { WebView.setWebContentsDebuggingEnabled(false); } catch (Throwable ignored) { }
+                }
+            });
             final WebView view = webView;
             if (view == null) return;
             postAndWait(new Runnable() {
