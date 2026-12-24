@@ -25,9 +25,21 @@
       if (u.indexOf('/alice/') >= 0 && u.indexOf('checkin') >= 0) trace('reqNow ' + u.replace(/^https?:\/\/[^/]+/, '').slice(0, 70) + ' status=' + status + ' t=' + (Date.now() % 100000));
     } catch (e) {}
   }
-  function recordNet(url, status, text, requestBody) {
+  function qsSummary(rawUrl, tag, status, text) {
+    try {
+      var u = new URL(rawUrl, location.href);
+      var get = function (k) { return u.searchParams.get(k); };
+      var has = function (k) { var v = get(k); return v ? 'Y' + String(v).length : 'N'; };
+      var code = '';
+      try { var p = JSON.parse(text || ''); code = String(p.code); } catch (e) {}
+      var path = u.pathname.replace('/alice/ug/campaign/', '~/').slice(-30);
+      trace('Q ' + tag + ' ' + path + ' aid=' + get('aid') + ' pcv=' + get('pc_version') + ' wp=' + get('web_platform') + ' rt=' + get('runtime_version') + ' ms=' + has('msToken') + ' ab=' + has('a_bogus') + ' st=' + status + ' code=' + code);
+    } catch (e) { trace('qs err ' + e); }
+  }
+  function recordNet(url, status, text, requestBody, finalUrl) {
     recordAll(url, status);
     try {
+      if (String(url || '').indexOf('/alice/') >= 0) qsSummary(finalUrl || url, 'net', status, text);
       if (net.length < 20) net.push({ url: String(url || '').slice(0, 180), status: status, body: String(text || '').slice(0, 260), req: String(requestBody || '').slice(0, 300) });
     } catch (e) {}
   }
@@ -86,10 +98,10 @@
           try { reqBody = (args[1] && args[1].body) ? String(args[1].body) : ''; } catch (e) {}
           var pending = originalFetch.apply(this, args);
           pending.then(function (response) { try { recordAll(url, response.status); } catch (e) {} }).catch(function () { try { recordAll(url, 'ERR'); } catch (e) {} });
-          if (/campaign|reward|checkin|sign|task/i.test(url)) {
+          if (/campaign|reward|checkin|sign|task|\/alice\//i.test(url)) {
             pending.then(function (response) {
               try {
-                response.clone().text().then(function (text) { recordNet(url, response.status, text, reqBody); }).catch(function () {});
+                response.clone().text().then(function (text) { recordNet(url, response.status, text, reqBody, response.url); }).catch(function () {});
               } catch (e) {}
             }).catch(function () {});
           }
@@ -104,10 +116,10 @@
       XMLHttpRequest.prototype.send = function () {
         var xhr = this;
         xhr.addEventListener('loadend', function () { try { recordAll(xhr.__allinUrl, xhr.status); } catch (e) {} });
-        if (/campaign|reward|checkin|sign|task/i.test(xhr.__allinUrl || '')) {
+        if (/campaign|reward|checkin|sign|task|\/alice\//i.test(xhr.__allinUrl || '')) {
           var body = arguments.length ? arguments[0] : '';
           xhr.addEventListener('load', function () {
-            try { recordNet(xhr.__allinUrl, xhr.status, xhr.responseText, body); } catch (e) {}
+            try { recordNet(xhr.__allinUrl, xhr.status, xhr.responseText, body, xhr.responseURL); } catch (e) {}
           });
         }
         return send.apply(this, arguments);
@@ -283,6 +295,14 @@
     try {
       st.stage = 'wait-page';
       report();
+      // 只读探针：验证页面安全 SDK(bdms) 是否给普通 /alice 请求自动附加 a_bogus/msToken。
+      try {
+        trace('bdms type=' + typeof window.bdms);
+        fetch('/alice/ug/campaign/v3/detail/?version_code=20800&language=zh&device_platform=web&aid=497858', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'Agw-Js-Conv': 'str' },
+          body: JSON.stringify({ campaign_group_code: 'pc_incentive_task_mvp_v3' })
+        }).then(function (r) { return r.text(); }).catch(function (e) { trace('probe fail ' + e); });
+      } catch (e) { trace('probe err ' + e); }
       var ready = await waitForCard(30000);
       if (ready === 'client_only') {
         finish({ outcome: 'failed', code: 'client_only', message: '豆包活动页提示仅支持在豆包电脑版参与（UA 未被识别）' });
