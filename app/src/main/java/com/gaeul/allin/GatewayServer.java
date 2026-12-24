@@ -4101,11 +4101,16 @@ public class GatewayServer extends NanoHTTPD {
                 return WorkBuddyCheckin.checkin(provider,fresh,this::openVendorConnection);
             }
             if("raccoon".equals(provider)) {
+                JSONObject fresh;
+                JSONObject result;
                 synchronized(accountOperationLock) {
-                    JSONObject fresh=ensureRaccoonToken(id,null,0);
+                    fresh=ensureRaccoonToken(id,null,0);
                     if(fresh==null)throw new IOException("account unavailable");
-                    return raccoonApi(id,storedAccess(fresh)).checkIn(System.currentTimeMillis());
+                    result=raccoonApi(id,storedAccess(fresh)).checkIn(System.currentTimeMillis());
                 }
+                if("captcha".equals(result.optString("outcome")) && "official_daily_claim_required".equals(result.optString("reasonCode")))
+                    return raccoonAutomaticDailyClaim(fresh,result);
+                return result;
             }
             if("loomy".equals(provider)) {
                 LoomyAuth.Refresh r=loomyApi().refreshDaily(account.optString("token"));
@@ -4133,6 +4138,46 @@ public class GatewayServer extends NanoHTTPD {
             }
             throw new IllegalArgumentException("unsupported checkin provider");
         }
+    }
+    /**
+     * 小浣熊每日积分（2026-12-09 起手动领取 + 阿里云验证码）：用隐藏 WebView 走官方页面领取。
+     * 成功以官方账单/官方领取接口为准；失败返回 safeToRetry 的 failed，交给 CheckinCenter 30 分钟后重试。
+     */
+    private JSONObject raccoonAutomaticDailyClaim(JSONObject account,JSONObject pending) {
+        String id=account.optString("id"),access=storedAccess(account);
+        if(context==null||access.isEmpty())return pending;
+        JSONObject claimed;
+        try {
+            claimed=RaccoonDailyClaim.claim(context,access,account.optString("refresh",""));
+        } catch(Throwable error) {
+            claimed=RaccoonDailyClaim.failure("自动领取组件出错："+error.getClass().getSimpleName());
+        }
+        String outcome=claimed.optString("outcome","failed");
+        if("claimed".equals(outcome)||"done".equals(outcome)) {
+            JSONObject verified=null;
+            try { verified=raccoonApi(id,access).checkinStatus(System.currentTimeMillis()); } catch(Exception ignored) { }
+            if(verified!=null&&Boolean.TRUE.equals(verified.opt("verified"))&&"done".equals(verified.optString("outcome")))
+                return verified.put("automaticDailyClaim",true);
+            JSONObject out=new JSONObject().put("outcome","claimed").put("verified",true)
+                    .put("evidenceType","official_daily_claim").put("claimPossible",true).put("automaticDailyClaim",true);
+            Object points=claimed.opt("grantedPoints");
+            if(points instanceof Number&&((Number)points).doubleValue()>0)out.put("credit",points);
+            boolean already="done".equals(outcome);
+            String message=already?"官方接口显示今日每日积分已领取":"小浣熊官方每日积分领取接口已确认领取";
+            Object credit=out.opt("credit");
+            if(credit instanceof Number)message+="（"+((Number)credit).longValue()+" 积分）";
+            return out.put("message",message);
+        }
+        if("captcha".equals(outcome)) {
+            String message=claimed.optString("message","");
+            return pending.put("automaticDailyClaim",true).put("message",message.isEmpty()?pending.optString("message"):message);
+        }
+        String reason=claimed.optString("message","");
+        JSONObject out=new JSONObject().put("outcome","failed").put("safeToRetry",true).put("claimPossible",true)
+                .put("automaticDailyClaim",true).put("reasonCode","automatic_daily_claim_failed")
+                .put("message","自动领取未成功："+(reason.isEmpty()?"稍后重试":reason));
+        if(claimed.has("code"))out.put("businessCode",claimed.opt("code"));
+        return out;
     }
     private static JSONObject loomyAvailability(Double quota) {
         boolean known=quota!=null&&Double.isFinite(quota)&&quota>=0;
