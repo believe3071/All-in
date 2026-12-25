@@ -75,6 +75,19 @@ public final class AccountRoutingPolicyOfflineTest {
         ordPace.observe(seats.get(2),allowance(100,90,0),now);
         List<String> paceOrder=ordPace.orderCandidates("pace",seats.subList(0,3),"m",now);
         check(paceOrder.equals(Arrays.asList(seats.get(1).ref,seats.get(0).ref,seats.get(2).ref)),"pace fallback order ranks by expiry pressure");
+        // Priority mode: 1 is highest, unset is lowest; removing the top seat falls through to the next level.
+        check(AccountRoutingPolicy.valid("priority"),"priority mode is valid");
+        AccountRoutingPolicy.Seat p1=new AccountRoutingPolicy.Seat("provider/p1","f1",1);
+        AccountRoutingPolicy.Seat p2=new AccountRoutingPolicy.Seat("provider/p2","f2",2);
+        AccountRoutingPolicy.Seat pUnset=new AccountRoutingPolicy.Seat("provider/p3","f3");
+        List<AccountRoutingPolicy.Seat> prioSeats=Arrays.asList(pUnset,p2,p1);
+        AccountRoutingPolicy prio=new AccountRoutingPolicy(()->now);
+        RecentUsageScheduler.Lease first=prio.select("priority",prioSeats,"m",now);
+        check(first.target.equals(p1.ref),"priority 1 wins over 2 and unset");first.cancel();
+        check(prio.orderCandidates("priority",prioSeats,"m",now).equals(Arrays.asList(p1.ref,p2.ref,pUnset.ref)),"priority fallback order is ascending level");
+        check(prio.basis(prioSeats,"m",now,"priority").equals("priority"),"priority basis reported");
+        RecentUsageScheduler.Lease second=prio.select("priority",Arrays.asList(pUnset,p2),"m",now);
+        check(second.target.equals(p2.ref),"priority 2 takes over when 1 is unavailable");second.cancel();
         System.out.println("AccountRoutingPolicyOfflineTest PASS: "+checks+" checks");
     }
 }

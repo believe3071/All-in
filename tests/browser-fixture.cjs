@@ -15,7 +15,7 @@ function dom(html,virtualTimeBudget,options={}){
  const dir=fs.mkdtempSync(path.join(base,'allin-browser-test-'));
  try{
   const file=path.join(dir,'test.html');fs.writeFileSync(file,html);
-  const args=['--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--user-data-dir='+path.join(dir,'profile'),'--dump-dom'];
+  const args=['--headless','--no-sandbox','--disable-gpu','--enable-unsafe-swiftshader','--disable-dev-shm-usage','--no-first-run','--no-default-browser-check','--user-data-dir='+path.join(dir,'profile'),'--dump-dom'];
   if(virtualTimeBudget)args.push('--virtual-time-budget='+virtualTimeBudget);
   if(options.windowSize)args.push('--window-size='+options.windowSize.map(n=>Math.max(320,Math.min(2000,Number(n)||900))).join(','));
   if(options.screenshot){

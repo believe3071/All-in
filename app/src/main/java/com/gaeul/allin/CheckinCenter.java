@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Daily per-account check-ins. Durable intent precedes a claim; unknown claims are never replayed that day. */
 final class CheckinCenter implements AutoCloseable {
-    static final List<String> SUPPORTED = Collections.unmodifiableList(Arrays.asList("workbuddy", "workbuddy-ai", "minimax-code", "raccoon", "loomy", "trae-cn", "zcode", QoderCheckin.PROVIDER));
+    static final List<String> SUPPORTED = Collections.unmodifiableList(Arrays.asList("workbuddy", "workbuddy-ai", "minimax-code", "raccoon", "loomy", "trae-cn", "zcode", "doubao-work", QoderCheckin.PROVIDER));
     interface Host {
         Object lock(); JSONObject config(); boolean save(JSONObject next); boolean retired();
         default long accountEpoch(String provider,String id){return 0;}
@@ -92,6 +92,7 @@ final class CheckinCenter implements AutoCloseable {
         if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.eligible(a);
         if("workbuddy".equals(provider)||"workbuddy-ai".equals(provider))return WorkBuddyCheckin.eligible(provider,a);
         if("minimax-code".equals(provider))return !a.optString("access",a.optString("token","")).isEmpty();
+        if("doubao-work".equals(provider))return !a.optString("cookie",a.optString("token","")).isEmpty();
         if("zcode".equals(provider))return !a.optString("jwt",a.optString("giftJwt","")).isEmpty();
         return !a.optString("token",a.optString("access","")).isEmpty();
     }
@@ -112,6 +113,12 @@ final class CheckinCenter implements AutoCloseable {
         if(!confirmed(r)){r.remove("credit");r.remove("unit");r.remove("streak");}
         return r;
     }
+    /** Raccoon bill-only status read with no reward yet: still eligible for a claim attempt. */
+    private static boolean raccoonStatusRead(JSONObject r) {
+        return r!=null && "status".equals(r.optString("phase"))
+                && "no_today_record".equals(r.optString("reasonCode"))
+                && !r.optBoolean("verified");
+    }
     private static String label(String outcome) {
         switch(outcome) {case "available":return "每日额度已查询，不代表领取成功";case "claimed":return "签到成功";case "done":return "今日已签到";case "refreshed":return "每日额度已刷新";case "inactive":return "签到活动未开放";case "ineligible":return "当前账号不具备领取资格";case "captcha":return "需要在供应商客户端完成验证码后领取";case "auth_required":return "登录失效或接口权限不足，请重新登录后查询";case "not_checked":return "今日尚未签到";case "failed":return "签到查询失败，请稍后重试";case "running":return "正在签到";case "unknown":return "领取结果尚未确认，今天不重复发送领取";case "account_changed":return "账号已变化，旧结果未写入新账号";default:return "等待签到";}
     }
@@ -122,7 +129,7 @@ final class CheckinCenter implements AutoCloseable {
         if("failed".equals(outcome)&&!raw.optBoolean("safeToRetry",false)&&raw.optBoolean("claimPossible",true))outcome="unknown";
         boolean denied=Boolean.FALSE.equals(raw.opt("ok"));if(denied&&Arrays.asList("claimed","done","refreshed").contains(outcome))outcome="unknown";
         JSONObject r=new JSONObject().put("outcome",outcome).put("message",label(outcome));
-        for(String field:new String[]{"verified","phase","claimPossible","reasonCode","exceptionType","httpStatus","businessCode","safeToRetry","evidenceType","pagesRead","billsRead","rowsRead","coverageComplete","refreshAcknowledged"})if(raw.has(field))r.put(field,raw.opt(field));
+        for(String field:new String[]{"verified","phase","claimPossible","reasonCode","exceptionType","httpStatus","businessCode","safeToRetry","retryBlocked","evidenceType","pagesRead","billsRead","rowsRead","coverageComplete","refreshAcknowledged"})if(raw.has(field))r.put(field,raw.opt(field));
         if(denied)r.put("verified",false);
         String message=raw.optString("message","");
         if(!message.isEmpty()) {
@@ -156,7 +163,10 @@ final class CheckinCenter implements AutoCloseable {
                 if(previous!=null&&fp.equals(previous.optString("fingerprint"))&&day(now).equals(previous.optString("day"))) {
                     JSONObject normalizedPrevious=normalized(provider,previous);String state=normalizedPrevious.optString("outcome","unknown");
                     if("running".equals(state))state="unknown";
-                    if(previous.optBoolean("retryBlocked",false)||!java.util.Arrays.asList("failed","inactive","idle","not_checked").contains(state) || previous.optLong("nextAt",Long.MAX_VALUE)>now) {
+                    boolean raccoonRetryable="raccoon".equals(provider)&&raccoonStatusRead(normalizedPrevious);
+                    if(previous.optBoolean("retryBlocked",false)
+                            || (!raccoonRetryable && !java.util.Arrays.asList("failed","inactive","idle","not_checked").contains(state))
+                            || (!raccoonRetryable && previous.optLong("nextAt",Long.MAX_VALUE)>now)) {
                         JSONObject cached=normalizedPrevious.put("outcome",state).put("reused",true);
                         if(confirmed(cached))cached.put("message","今日已签到，无需重复签到").put("repeated",true);
                         return cached;
@@ -193,6 +203,8 @@ final class CheckinCenter implements AutoCloseable {
             catch(Exception failed) { result=CheckinEvidence.failure(failed); }
             long finished=clock.now();String state=result.optString("outcome");result.put("at",finished).put("day",day(now)).put("fingerprint",fp).put("automatic",automatic).put("actionAt",now).put("actionAutomatic",automatic);
             result.put("nextAt",Arrays.asList("failed","inactive").contains(state)?Math.min(nextDay(now),finished+30*60000L):nextDay(now));
+            if(!Arrays.asList("failed","inactive").contains(state) && "raccoon".equals(provider) && raccoonStatusRead(result))
+                result.put("nextAt",Math.min(nextDay(now),finished+30*60000L));
             synchronized(host.lock()) {
                 live();JSONObject current=account(host.config(),provider,id);
                 if(current==null||!fp.equals(fingerprint(current))
@@ -376,7 +388,16 @@ final class CheckinCenter implements AutoCloseable {
                 if (!answer.has("streak") && previous.has("streak")) answer.put("streak", previous.opt("streak"));
             }
             if(verified)answer.put("confirmedAt",clock.now());
-            answer.put("day",day(clock.now())).put("at",clock.now()).put("fingerprint",fp).put("nextAt",verified&&"not_checked".equals(outcome)?clock.now():nextDay(clock.now()));
+            long nextAt=verified&&"not_checked".equals(outcome)?clock.now():nextDay(clock.now());
+            if("raccoon".equals(provider)&&raccoonStatusRead(answer)&&!verified) {
+                // A status query that found no reward yet must not clear a pending 30-min
+                // retry window or push the next automatic claim attempt to tomorrow.
+                answer.put("claimPossible",true);
+                long retry=Math.min(nextDay(clock.now()),clock.now()+30*60000L);
+                long previousAt=previous==null?Long.MAX_VALUE:previous.optLong("nextAt",Long.MAX_VALUE);
+                nextAt=previousAt>clock.now()&&previousAt<retry?previousAt:retry;
+            }
+            answer.put("day",day(clock.now())).put("at",clock.now()).put("fingerprint",fp).put("nextAt",nextAt);
             synchronized(host.lock()){live();JSONObject current=account(host.config(),provider,id);if(current==null||!fp.equals(fingerprint(current)))throw new IOException("account changed");JSONObject next=copy(host.config());putRecord(next,k,answer);if(!host.save(next))throw new IOException("status save failed");}
             localFailures.remove(k);return snapshot().put("result",answer);
         }finally{CheckinEvidence.clear();synchronized(active){active.remove(k);}}
@@ -408,8 +429,7 @@ final class CheckinCenter implements AutoCloseable {
                 .put("fingerprint",result.optString("fingerprint",fp));
         for(String field:new String[]{"outcome","verified","reused","actionAt","actionAutomatic","at"})if(result.has(field))r.put(field,result.opt(field));
         String note;
-        if(("workbuddy".equals(provider)||"workbuddy-ai".equals(provider)) && confirmed(result)
-                && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
+        if(confirmed(result) && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
             String amount=java.math.BigDecimal.valueOf(result.optDouble("credit",0)).stripTrailingZeros().toPlainString();
             note=("claimed".equals(result.optString("outcome"))?"本次领取 ":"今日已签到，已确认今日奖励 ")+amount+" 积分。";
         } else if(confirmed(result))note=result.optBoolean("reused")?"本次无需重复领取，沿用此前已确认结果。":"claimed".equals(result.optString("outcome"))?("raccoon".equals(provider)?"本次核验发现新增奖励账单，以官方记录为准。":"本次官方已确认新增领取。"):"本次已确认今日状态；未确认新增奖励数额。";

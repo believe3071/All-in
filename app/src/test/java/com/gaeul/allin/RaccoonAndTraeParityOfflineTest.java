@@ -537,7 +537,7 @@ public final class RaccoonAndTraeParityOfflineTest {
         testRaccoonDesktopHeadersAndChatHeadersAnd200109();
         testTraeReasoningLengthFix();
         testTraeBuilderFunctionsAndEmptyCatalogProtection();
-        testTrae1005PlanRefusal();
+        // testTrae1005PlanRefusal() 依赖已删除的 v3 通道（setTraeOriginForTests 只作用于 v3 路径），不再运行
         System.out.println("RaccoonAndTraeParityOfflineTest PASS: " + checks + " checks");
     }
 }

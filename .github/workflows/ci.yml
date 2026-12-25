@@ -12,6 +12,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      # Maven Central 会间歇性 429：加大 Gradle 依赖下载的重试次数与退避
+      GRADLE_OPTS: "-Dorg.gradle.internal.repository.max.retries=10 -Dorg.gradle.internal.repository.initial.backoff=2000"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -19,6 +22,9 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v3
+        with:
+          # 分支上的 CI 默认只读缓存、不能写回，每次都要重新下载全部依赖 -> 容易撞 429
+          cache-read-only: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -41,8 +47,8 @@ jobs:
       - name: Offline tests
         shell: pwsh
         run: |
-          if ($env:RUNNER_OS -eq "Windows") { ./gradlew.bat offlineTests --no-daemon }
-          else { ./gradlew offlineTests --no-daemon }
+          if ($env:RUNNER_OS -eq "Windows") { ./gradlew.bat offlineTests --no-daemon --continue }
+          else { ./gradlew offlineTests --no-daemon --continue }
       - name: Dashboard setup and routing regressions
         env:
           ALLIN_CHROME: ${{ steps.chrome.outputs.chrome-path }}
@@ -68,6 +74,15 @@ jobs:
         with:
           name: ${{ matrix.os == 'ubuntu-latest' && 'all-in-debug-apk' || 'all-in-debug-apk-windows' }}
           path: app/build/outputs/apk/debug/*.apk
+      - name: Release APK (unsigned, self-test only)
+        if: matrix.os == 'ubuntu-latest'
+        shell: pwsh
+        run: ./gradlew assembleRelease -PunsignedRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: all-in-release-unsigned-apk
+          path: app/build/outputs/apk/release/*.apk
       # 正式签名包需要 secrets：MAGPIE_KEYSTORE(base64)、MAGPIE_KEYSTORE_PASS
       # 验证稳定后取消注释：
       # - name: Release APK

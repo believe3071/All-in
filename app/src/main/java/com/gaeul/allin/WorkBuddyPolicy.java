@@ -2,6 +2,7 @@ package com.gaeul.allin;
 
 import com.gaeul.allin.json.JSONObject;
 import com.gaeul.allin.json.JSONArray;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -10,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -19,15 +21,84 @@ public final class WorkBuddyPolicy {
     static final String AI_APP="5.12.5", AI_CLI="2.181.0";
     static final String AI_BUILD_COMMIT="fa32a818e8923b79bf4e17240ef9391f9ed128cb";
     static final String AI_BUILD_DATE="2026-12-14T16:40:20.316Z";
-    static final String CN_CHECKIN_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/"+CN_APP+" Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
-    static final String AI_ELECTRON_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
+    static final String CLIENT_PLATFORM="macos";
+    static final String STAINLESS_PACKAGE_VERSION="7.39.0";
+    static final String STAINLESS_OS="MacOS";
+    static final String STAINLESS_ARCH="arm64";
+    static final String STAINLESS_RUNTIME_VERSION="v22.21.1";
+    static final String CN_CHECKIN_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/"+CN_APP+" Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
+    static final String AI_ELECTRON_UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36";
     static String app(boolean ai) { return ai ? AI_APP : CN_APP; }
+    /** 国内版 Turing Shield 设备风控头：一设备一账号一值，有则注入、无则降级，海外版不产该头。 */
+    static String deviceToken(JSONObject account) {
+        if (account == null) return "";
+        String token = account.optString("deviceToken", "").trim();
+        if (token.isEmpty()) token = account.optString("device_token", "").trim();
+        return token.length() >= 32 && token.length() <= 4096 && safe(token) ? token : "";
+    }
     static String agent(boolean ai) {
         return "WorkBuddy/"+app(ai)+" "+(ai?"workbuddy-ai":"WorkBuddy")+"/"+app(ai)+" CLI/"+(ai?AI_CLI:CN_CLI);
+    }
+    /** 后台服务（登录、刷新令牌、上报）的官方 UA：<app>/<ver> <app>/<ver> CLI/<cli>。 */
+    static String daemonUserAgent(boolean ai) {
+        String app=ai?"workbuddy-ai":"WorkBuddy";
+        return app+"/"+app(ai)+" "+app+"/"+app(ai)+" CLI/"+(ai?AI_CLI:CN_CLI);
+    }
+    /** 官方内置 CLI 自动补齐的请求体字段；客户端已有的字段原样保留。 */
+    static void injectOfficialBodyFields(JSONObject payload, boolean ai) {
+        if(payload==null)return;
+        if(!payload.has("cache_retention"))payload.put("cache_retention","long");
+        if(!payload.has("reasoning_summary")&&hasReasoningEffort(payload))payload.put("reasoning_summary","auto");
+        JSONArray messages=payload.optJSONArray("messages");
+        if(messages==null)return;
+        JSONObject extra=payload.optJSONObject("extra_vars");
+        if(extra==null)extra=new JSONObject();
+        if(!extra.has("harnessMetadata")) {
+            JSONObject meta=new JSONObject().put("schemaVersion",1)
+                    .put("harnessVersion",ai?AI_CLI:CN_CLI).put("stepIndex",0)
+                    .put("agent",new JSONObject().put("depth",0));
+            extra.put("harnessMetadata",meta.toString());
+        }
+        if(!extra.has("initiator")&&messages.length()>0) {
+            JSONObject last=messages.optJSONObject(messages.length()-1);
+            if(last!=null&&"user".equals(last.optString("role","")))extra.put("initiator","user");
+        }
+        payload.put("extra_vars",extra);
+    }
+    private static boolean hasReasoningEffort(JSONObject payload) {
+        if(payload.opt("reasoning_effort") instanceof String)return true;
+        JSONObject reasoning=payload.optJSONObject("reasoning");
+        return reasoning!=null&&reasoning.opt("effort") instanceof String;
     }
     private static final byte[] SALT = new byte[32];
     static { new SecureRandom().nextBytes(SALT); }
     private WorkBuddyPolicy() {}
+
+    /** 官方桌面端后台 AuthService（额度查询、签到）的请求头族；axios UA，不走请求框架。 */
+    static Map<String,String> authServiceHeaders(String provider, JSONObject account) {
+        boolean ai="workbuddy-ai".equals(provider);
+        if(!ai && !"workbuddy".equals(provider))return Collections.emptyMap();
+        String key=account==null?"":account.optString("access",account.optString("token","")).trim();
+        if(!safe(key))return Collections.emptyMap();
+        String uid=accountHeaderValue(account,"uid");
+        Map<String,String> out=new LinkedHashMap<>();
+        out.put("Accept","application/json");
+        out.put("Accept-Encoding","identity");
+        out.put("Content-Type","application/json");
+        out.put("X-Request-ID",UUID.randomUUID().toString().replace("-",""));
+        out.put("User-Agent","axios/1.16.1");
+        out.put("Authorization","Bearer "+key);
+        if(!uid.isEmpty())out.put("X-User-Id",uid);
+        try{String enterprise=WorkBuddyLogin.enterpriseValue(account);if(!enterprise.isEmpty()){out.put("X-Enterprise-Id",enterprise);out.put("X-Tenant-Id",enterprise);}}
+        catch(IOException invalid){return Collections.emptyMap();}
+        String domain=ai?"www.workbuddy.ai":accountHeaderValue(account,"domain");
+        if(!domain.isEmpty())out.put("X-Domain",domain);
+        out.put("X-Client-Version",app(ai));
+        out.put("X-Client-Platform",CLIENT_PLATFORM);
+        out.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) out.put("X-Device-Token",dev); }
+        return out;
+    }
 
     /** Account catalog authentication shares the selected account's scope, never client headers. */
     public static Map<String,String> catalogHeaders(String provider,String url,String credential,JSONObject account) {
@@ -51,8 +122,11 @@ public final class WorkBuddyPolicy {
         if(!uid.isEmpty())out.put("X-User-Id",uid);
         try {String enterprise=WorkBuddyLogin.enterpriseValue(account);if(!enterprise.isEmpty()){out.put("X-Enterprise-Id",enterprise);out.put("X-Tenant-Id",enterprise);}}
         catch(java.io.IOException invalid){throw new IllegalArgumentException("Invalid WorkBuddy enterprise identity");}
-        out.put("User-Agent",ai?AI_ELECTRON_UA:agent(false));
-        if(ai){out.put("Accept-Language","en");out.put("X-Client-Commit",AI_BUILD_COMMIT);out.put("X-Client-Release-Date",AI_BUILD_DATE);}
+        out.put("User-Agent",agent(ai));
+        if(ai)out.put("Accept-Language","en");
+        out.put("X-Client-Version",app(ai));
+        out.put("X-Client-Platform",CLIENT_PLATFORM);
+        out.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
         out.put("X-Requested-With","XMLHttpRequest");out.put("X-Product","SaaS");out.put("X-IDE-Type","WorkBuddy");
         out.put("X-IDE-Name","WorkBuddy");out.put("X-IDE-Version",app(ai));out.put("X-Agent-Intent","craft");
         out.put("X-Agent-Purpose","conversation");out.put("X-Agent-Type","main");out.put("X-Auth-Refresh-Source","workbuddy");
@@ -135,6 +209,8 @@ public final class WorkBuddyPolicy {
         if (apiKey) {
             h.put("X-API-Key", key);
             if (uid.isEmpty()) uid = "anonymous_" + key.substring(Math.max(0, key.length() - 8));
+        } else if (ai) {
+            h.put("X-Domain", "www.workbuddy.ai");
         } else if (!domain.isEmpty()) {
             h.put("X-Domain", domain);
         } else if (imageRoute) {
@@ -143,6 +219,10 @@ public final class WorkBuddyPolicy {
         if (!uid.isEmpty()) h.put("X-User-Id", uid);
         h.put("User-Agent", imageRoute && ai ? AI_ELECTRON_UA : agent(ai));
         if(ai){h.put("Accept-Language","en");h.put("X-Client-Commit",AI_BUILD_COMMIT);h.put("X-Client-Release-Date",AI_BUILD_DATE);}
+        h.put("X-Client-Version", app(ai));
+        h.put("X-Client-Platform", CLIENT_PLATFORM);
+        h.put("X-Client-Product", ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) h.put("X-Device-Token",dev); }
         h.put("X-Requested-With", "XMLHttpRequest");
         h.put("X-Product", "SaaS");
         h.put("X-IDE-Type", "WorkBuddy");
@@ -162,10 +242,10 @@ public final class WorkBuddyPolicy {
         h.put("X-Stainless-Timeout", "1200");
         h.put("X-Stainless-Lang", "js");
         h.put("X-Stainless-Package-Version", imageRoute ? "6.25.0" : "7.39.0");
-        h.put("X-Stainless-OS", "Linux");
+        h.put("X-Stainless-OS", STAINLESS_OS);
         h.put("X-Stainless-Arch", "arm64");
         h.put("X-Stainless-Runtime", "node");
-        h.put("X-Stainless-Runtime-Version", "v22.21.1");
+        h.put("X-Stainless-Runtime-Version", STAINLESS_RUNTIME_VERSION);
         String session = explicitSession == null ? "" : explicitSession.trim();
         // Account identity must survive credential refresh and be scoped for every session,
         // including UUIDs. Without a trusted account/session, do not correlate requests.
@@ -183,6 +263,15 @@ public final class WorkBuddyPolicy {
         String message = UUID.randomUUID().toString().replace("-", "");
         h.put("X-Conversation-Message-ID", message);
         h.put("X-Request-ID", message);
+        // 官方客户端携带的链路头；trace id 复用本轮 32 位 hex 标识。
+        String trace = turn.toLowerCase(Locale.ROOT);
+        String span = randomId().substring(0,16);
+        h.put("X-Trace-ID", trace);
+        h.put("X-B3-TraceId", trace);
+        h.put("X-B3-SpanId", span);
+        h.put("X-B3-Sampled", "1");
+        h.put("traceparent", "00-"+trace+"-"+span+"-01");
+        h.put("b3", trace+"-"+span+"-1");
         return h;
     }
 

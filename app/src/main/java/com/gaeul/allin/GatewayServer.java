@@ -2902,6 +2902,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(before!=null && refreshedCandidate!=null && WorkBuddyAuth.tokensChanged(before,refreshedCandidate))
                     trace.add(refreshValueRotated(provider,value,refreshedCandidate.optString("refresh","")) ?
                             WorkBuddyRenewalLog.Event.ROTATED:WorkBuddyRenewalLog.Event.UPDATED,refreshedCandidate,null);
+                clearAccountDemote(provider,refreshCandidateId(account,id));
                 if (workBuddyRecoveryProbe) clearWorkBuddyUnknownProbe(provider, value);
                 return refreshedCandidate;
             } catch (TokenMaintenance.Deferred deferred) {
@@ -2927,6 +2928,9 @@ public class GatewayServer extends NanoHTTPD {
                     // 上游明确撤销授权（国内版普通 401 单独退避）：立即升级为永久 SPENT(s)，不再浪费恢复试探
                     markWorkBuddyUnknownProbeExhausted(provider, value);
                     noteSpentRefreshFence(provider, value);
+                    // refresh 被吊销（12153）不会自愈：长封到次日，不等 15 分钟降级到期
+                    demoteAccount(provider,refreshCandidateId(account,id),
+                            System.currentTimeMillis()+ACCOUNT_REVOKED_DEMOTE_MS);
                 } else if (failure.transientEdgeRefusal) {
                     // 边缘明确瞬时拒收：释放新预登记；若是恢复试探也不消耗试探配额
                     releaseReservedRefreshFence(reservation);
@@ -4100,12 +4104,20 @@ public class GatewayServer extends NanoHTTPD {
                 JSONObject fresh=ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN);
                 return WorkBuddyCheckin.checkin(provider,fresh,this::openVendorConnection);
             }
+            if("doubao-work".equals(provider)) {
+                return DoubaoWorkCheckin.claim(account,context,doubaoWorkFactory(),doubaoWorkOrigin(),null);
+            }
             if("raccoon".equals(provider)) {
+                JSONObject fresh;
+                JSONObject result;
                 synchronized(accountOperationLock) {
-                    JSONObject fresh=ensureRaccoonToken(id,null,0);
+                    fresh=ensureRaccoonToken(id,null,0);
                     if(fresh==null)throw new IOException("account unavailable");
-                    return raccoonApi(id,storedAccess(fresh)).checkIn(System.currentTimeMillis());
+                    result=raccoonApi(id,storedAccess(fresh)).checkIn(System.currentTimeMillis());
                 }
+                if("captcha".equals(result.optString("outcome")) && "official_daily_claim_required".equals(result.optString("reasonCode")))
+                    return raccoonAutomaticDailyClaim(fresh,result);
+                return result;
             }
             if("loomy".equals(provider)) {
                 LoomyAuth.Refresh r=loomyApi().refreshDaily(account.optString("token"));
@@ -4119,6 +4131,11 @@ public class GatewayServer extends NanoHTTPD {
                 // The status balance is not evidence of this attempt's newly granted reward.
                 JSONObject result=new JSONObject().put("outcome",raw.optString("outcome","unknown"));
                 if("done".equals(raw.optString("outcome"))){JSONObject status=raw.optJSONObject("status");result.put("verified",status!=null&&Boolean.TRUE.equals(status.opt("checked_in"))).put("evidenceType","official_status").put("message","今日签到状态已确认；上游未提供本次新增奖励数额");}
+                Object credit=raw.opt("credit");
+                if("done".equals(raw.optString("outcome")) && credit instanceof Number && ((Number)credit).doubleValue()>0) {
+                    String amount=java.math.BigDecimal.valueOf(((Number)credit).doubleValue()).stripTrailingZeros().toPlainString();
+                    result.put("outcome","claimed").put("credit",credit).put("message","本次领取 "+amount+" 积分。");
+                }
                 return result;
             }
             if("zcode".equals(provider)) {
@@ -4134,6 +4151,47 @@ public class GatewayServer extends NanoHTTPD {
             throw new IllegalArgumentException("unsupported checkin provider");
         }
     }
+    /**
+     * 小浣熊每日积分（2026-12-09 起手动领取 + 阿里云验证码）：用隐藏 WebView 走官方页面领取。
+     * 成功以官方账单/官方领取接口为准；失败返回 safeToRetry 的 failed，交给 CheckinCenter 30 分钟后重试。
+     */
+    private JSONObject raccoonAutomaticDailyClaim(JSONObject account,JSONObject pending) {
+        String id=account.optString("id"),access=storedAccess(account);
+        if(context==null||access.isEmpty())return pending;
+        JSONObject claimed;
+        try {
+            claimed=RaccoonDailyClaim.claim(context,access,account.optString("refresh",""));
+        } catch(Throwable error) {
+            claimed=RaccoonDailyClaim.failure("自动领取组件出错："+error.getClass().getSimpleName());
+        }
+        String outcome=claimed.optString("outcome","failed");
+        if("claimed".equals(outcome)||"done".equals(outcome)) {
+            JSONObject verified=null;
+            try { verified=raccoonApi(id,access).checkinStatus(System.currentTimeMillis()); } catch(Exception ignored) { }
+            if(verified!=null&&Boolean.TRUE.equals(verified.opt("verified"))&&"done".equals(verified.optString("outcome")))
+                return verified.put("automaticDailyClaim",true);
+            JSONObject out=new JSONObject().put("outcome","claimed").put("verified",true)
+                    .put("evidenceType","official_daily_claim").put("claimPossible",true).put("automaticDailyClaim",true);
+            Object points=claimed.opt("grantedPoints");
+            if(points instanceof Number&&((Number)points).doubleValue()>0)out.put("credit",points);
+            boolean already="done".equals(outcome);
+            String message=already?"官方接口显示今日每日积分已领取":"小浣熊官方每日积分领取接口已确认领取";
+            Object credit=out.opt("credit");
+            if(credit instanceof Number)message+="（"+((Number)credit).longValue()+" 积分）";
+            return out.put("message",message);
+        }
+        if("captcha".equals(outcome)) {
+            String message=claimed.optString("message","");
+            return pending.put("automaticDailyClaim",true).put("message",message.isEmpty()?pending.optString("message"):message);
+        }
+        String reason=claimed.optString("message","");
+        JSONObject out=new JSONObject().put("outcome","failed").put("safeToRetry",true).put("claimPossible",true)
+                .put("automaticDailyClaim",true).put("reasonCode","automatic_daily_claim_failed")
+                .put("message","自动领取未成功："+(reason.isEmpty()?"稍后重试":reason)
+                        +(BackgroundKeepAlive.overlayGranted(context)?"":"；建议在 All In 权限中心开启「悬浮窗」后重试"));
+        if(claimed.has("code"))out.put("businessCode",claimed.opt("code"));
+        return out;
+    }
     private static JSONObject loomyAvailability(Double quota) {
         boolean known=quota!=null&&Double.isFinite(quota)&&quota>=0;
         JSONObject r=new JSONObject().put("outcome",known?"available":"unknown").put("verified",false).put("evidenceType","wallet_only").put("reasonCode","no_daily_status").put("claimPossible",false).put("phase","status").put("message",known?"每日额度已查询；余额可用不代表本次新增了签到奖励。":"每日额度暂未完整返回，不能确认本次新增奖励。");
@@ -4146,6 +4204,7 @@ public class GatewayServer extends NanoHTTPD {
             if(QoderCheckin.PROVIDER.equals(provider))return QoderCheckin.status(account,System.currentTimeMillis(),this::openVendorConnection);
             if(isWorkBuddyProvider(provider))return WorkBuddyCheckin.status(provider,ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.CHECKIN),this::openVendorConnection);
             if("raccoon".equals(provider)){JSONObject fresh=ensureRaccoonToken(id,null,0);if(fresh==null)throw new IOException("account unavailable");return raccoonApi(id,storedAccess(fresh)).checkinStatus(System.currentTimeMillis());}
+            if("doubao-work".equals(provider))return DoubaoWorkCheckin.status(account,doubaoWorkFactory(),doubaoWorkOrigin(),null);
             if("trae-cn".equals(provider)){
                 JSONObject r=traeControl().api("/api/trae/checkin-status",Collections.singletonMap("accountId",id),new JSONObject()),status=r.optJSONObject("status");
                 if(status!=null&&status.opt("checked_in") instanceof Boolean)return new JSONObject().put("verified",true).put("outcome",status.optBoolean("checked_in")?"done":"not_checked").put("message",status.optBoolean("checked_in")?"今日已签到，无需重复签到":"今日尚未签到");
@@ -5482,7 +5541,16 @@ public class GatewayServer extends NanoHTTPD {
     }
     private static AccountRoutingPolicy.Seat routingSeat(String provider,JSONObject a) {
         String id=a.optString("id","");if(id.isEmpty())id=routingHash(storedAccess(a));
-        return new AccountRoutingPolicy.Seat(provider+"/account/"+id,routingSeatFingerprint(provider,a));
+        return new AccountRoutingPolicy.Seat(provider+"/account/"+id,routingSeatFingerprint(provider,a),accountPriority(a));
+    }
+    /** Per-account routing priority: 1 is highest, 2 next, ...; unset is lowest. */
+    private static int accountPriority(JSONObject a) {
+        if(a==null)return Integer.MAX_VALUE;
+        Object raw=a.opt("priority");
+        if(!(raw instanceof Number))return Integer.MAX_VALUE;
+        double n=((Number)raw).doubleValue();
+        if(!Double.isFinite(n)||n!=Math.rint(n)||n<1||n>999)return Integer.MAX_VALUE;
+        return (int)n;
     }
     private static String routingReferenceModel(JSONObject provider) {
         if(provider==null)return "";
@@ -5771,6 +5839,7 @@ public class GatewayServer extends NanoHTTPD {
                 .put("observedAt",now).put("windows",new JSONArray());
         boolean drained=!uncertain && !unlimited && positivePack && !live;
         long reset=traeCredits().observe(id,now,drained);
+        if (!drained && !uncertain) clearAccountDemote("trae-cn", id);
         if(unlimited) return allowance.put("unlimited",true);
         if(limit>0) {
             double percent=Math.max(0,Math.min(100,(used/limit)*100));
@@ -9678,7 +9747,21 @@ public class GatewayServer extends NanoHTTPD {
                 if (providerFilter.length() > 64) providerFilter = providerFilter.substring(0, 64);
                 JSONObject out = new JSONObject();
                 UsageLedger.QueryRows sessionResult = UsageLedger.recentRequestsWithStatus(limit, failedOnly, providerFilter);
-                out.put("sessions", sessionResult.rows);
+                JSONArray mergedSessions = new JSONArray();
+                long nowMsSessions = System.currentTimeMillis();
+                if (!failedOnly && (providerFilter.isEmpty() || "trae-cn".equals(providerFilter))) {
+                    java.util.List<JSONObject> liveList = new java.util.ArrayList<>();
+                    for (java.util.Map.Entry<String, JSONObject> en : liveTraeQueueMap().entrySet()) {
+                        JSONObject q = en.getValue();
+                        long qStart = q.optLong("queueStartAt", nowMsSessions);
+                        if (nowMsSessions - qStart > 15 * 60_000L) { liveTraeQueueMap().remove(en.getKey()); continue; }
+                        liveList.add(new JSONObject(q.toString()).put("durationMs", nowMsSessions - qStart).put("queueWaitMs", nowMsSessions - qStart));
+                    }
+                    liveList.sort((a, b) -> Long.compare(b.optLong("timestamp", 0), a.optLong("timestamp", 0)));
+                    for (JSONObject q : liveList) { if (mergedSessions.length() < limit) mergedSessions.put(q); }
+                }
+                for (int i = 0; i < sessionResult.rows.length() && mergedSessions.length() < limit; i++) mergedSessions.put(sessionResult.rows.opt(i));
+                out.put("sessions", mergedSessions);
                 if (sessionResult.patchBucketOverflow) {
                     out.put("storageComplete", false);
                     out.put("patchBucketOverflow", true);
@@ -11973,6 +12056,44 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
 
+            // Per-account routing priority (1 = highest). Clearing restores the lowest priority.
+            if (uri.startsWith("/api/auth/") && uri.endsWith("/priority") && "POST".equalsIgnoreCase(method)) {
+                String[] parts=uri.split("/");
+                if(parts.length!=5) return errorResponse(404,"Unknown account operation");
+                JSONObject req=new JSONObject(rawBody);
+                Object idRaw=req.opt("id"), prioRaw=req.opt("priority");
+                if(!(idRaw instanceof String) || !req.has("expectedStateToken") || !validExpectedStateToken(req))
+                    return errorResponse(400,"账号或优先级格式无效，请刷新后重试");
+                int priority=Integer.MAX_VALUE;
+                if(prioRaw!=null && prioRaw!=JSONObject.NULL) {
+                    if(!(prioRaw instanceof Number)) return errorResponse(400,"优先级需为 1–999 的整数");
+                    double n=((Number)prioRaw).doubleValue();
+                    if(!Double.isFinite(n)||n!=Math.rint(n)||n<1||n>999) return errorResponse(400,"优先级需为 1–999 的整数");
+                    priority=(int)n;
+                }
+                String id=((String)idRaw).trim();
+                if(id.isEmpty()) return errorResponse(400,"账号标识无效");
+                synchronized(this) {
+                    JSONObject current=getProviderById(parts[3]);
+                    if(current==null) return errorResponse(404,"供应商不存在");
+                    if(!providerStateMatches(req,current)) return errorResponse(409,"账号状态已变化，请刷新后重试");
+                    JSONObject staged=new JSONObject(configJson.toString());
+                    JSONObject target=findProviderById(staged.optJSONArray("providers"),parts[3]);
+                    JSONArray accounts=target.optJSONArray("accounts");JSONObject selected=null;
+                    for(int i=0;accounts!=null && i<accounts.length();i++) {
+                        JSONObject account=accounts.optJSONObject(i);
+                        if(account!=null && id.equals(account.optString("id"))) {if(selected!=null)return errorResponse(409,"账号标识冲突");selected=account;}
+                    }
+                    if(selected==null) return errorResponse(404,"该账号已不在池中");
+                    if(priority==Integer.MAX_VALUE)selected.remove("priority");else selected.put("priority",priority);
+                    try {persistConfigStrict(staged);}catch(IOException failure){return errorResponse(500,"优先级未保存，原账号保持不变");}
+                    advanceProviderStateRevision(parts[3]);
+                    return jsonResponse(new JSONObject().put("ok",true).put("providerId",parts[3]).put("id",id)
+                            .put("priority",priority==Integer.MAX_VALUE?JSONObject.NULL:Integer.valueOf(priority))
+                            .put("stateToken",providerStateToken(getProviderById(parts[3]))));
+                }
+            }
+
             // 7. 全平台通用账号移除 API: /api/auth/{provider}/remove
             if (uri.startsWith("/api/auth/") && uri.endsWith("/remove") && "POST".equalsIgnoreCase(method)) {
                 String[] parts=uri.split("/");
@@ -13838,6 +13959,8 @@ public class GatewayServer extends NanoHTTPD {
         GatewayAccessCatalog.preserveAccountScope(configJson,staged);
         persistConfigStrict(staged);
         String savedId = saved.optString("id", "");
+        // 重新登录拿到新凭据并写回同一账号槽位：旧的 refresh 吊销 24h 降级不能再封新凭据。
+        clearAccountDemote(provider, savedId);
         if("workbuddy".equals(provider))WorkBuddyRenewalLog.add(configFile,storedTokenIdentity(saved),
                 WorkBuddyRenewalLog.Source.LOGIN,false,false,WorkBuddyRenewalLog.Event.LOGIN,saved,null);
         invalidateBillingDisplayName(provider, savedId);
@@ -15959,6 +16082,17 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
+    /** A Trae decoder detail raised without failing the stream: a native tool call name the request
+     *  never declared is now passed through unchanged (the client can answer it), but the name is
+     *  still logged so the odd name stays visible. The thread-local row supplies the requestId. */
+    static void diagnosticProtocolDetail(String detail) {
+        UsageLedger.Row row = U_ROW.get();
+        String reqId = row == null || row.requestId == null ? "" : row.requestId;
+        String clean = detail == null ? "" : detail.replaceAll("[^A-Za-z0-9 _.:/-]", "?");
+        if (clean.length() > 200) clean = clean.substring(0, 200);
+        emitDiagnosticLog(true, "trae_stream_protocol_detail reqId=" + reqId + " detail=" + clean);
+    }
+
     private static final ThreadLocal<java.util.List<String>> ACTIVE_SECRETS = new ThreadLocal<>();
 
     private static void addSecretValue(java.util.List<String> targetList, String secret) {
@@ -16814,20 +16948,25 @@ public class GatewayServer extends NanoHTTPD {
             JSONObject error = root.optJSONObject("error");
             String code = error == null ? root.optString("code", "") : error.optString("code", root.optString("code", ""));
             String type = error == null ? root.optString("type", "") : error.optString("type", "");
-            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type);
+            String message = error == null ? "" : error.optString("message", "");
+            if (message.isEmpty()) message = root.optString("msg", root.optString("message", ""));
+            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type)
+                    || (status == 429 && ("14003".equals(code)
+                            || message.toLowerCase(java.util.Locale.ROOT).contains("too many requests")));
         } catch (RuntimeException malformed) { return false; }
     }
 
     private static boolean workBuddyRateOrQuotaCode(String code) {
         switch (code) {
             case "rate_limit": case "rate_limit_error": case "rate_limit_exceeded": case "requests_rate_limited":
-            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted":
+            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted": case "14003":
                 return true;
             default: return false;
         }
     }
     private static boolean accountSwitchAllowed(Attempt attempt) {
         if(attempt==null || attempt.executionUnknown || attempt.protocolFailure || attempt.stopFallback)return false;
+        if(attempt.switchAccount) return true;
         if(attempt.zcodePatUnavailable) return !attempt.sent;
         if(attempt.localRejection && !"Account is in rate-limit cooldown".equals(attempt.body))return false;
         return attempt.status==429 || attempt.status==402 || attempt.status==401;
@@ -17554,6 +17693,13 @@ public class GatewayServer extends NanoHTTPD {
                         continue;
                     }
                     if(candidate.account!=null && !AccountGenerations.enabled(candidate.account)) {it.remove();continue;}
+                    if(candidate.account!=null) {
+                        long demoteWait=accountDemoteRemaining(candidate);
+                        if(demoteWait>0) {
+                            cooled=true; earliest=Math.min(earliest,quotaCheckAt+demoteWait);
+                            it.remove(); continue;
+                        }
+                    }
                     if (isAntigravityTosDisabled(candidate, quotaCheckAt)) {
                         skippedAntigravityDisabled = true;
                         if (disabledAntigravityTarget == null) disabledAntigravityTarget = candidate;
@@ -17907,6 +18053,19 @@ public class GatewayServer extends NanoHTTPD {
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
                         rememberAccountRefusal(target,last);
+                    // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx / 无码 429 若只做本次
+                    // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
+                    // 已有明确业务码的（4011/4008/5900000/4001）仍走各自专门冷却。
+                    if(!last.ok && last.sent && accountSwitchAllowed(last) && !skipBare429Cooldown
+                            && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
+                            && (last.status==401 || last.status==402 || last.status==403
+                                || last.status==429 || last.status>=500)) {
+                        String failureBody=last.body==null?"":last.body;
+                        boolean typedCode=failureBody.contains("code 4011")||failureBody.contains("code 4008")
+                                ||failureBody.contains("code 5900000")||failureBody.contains("code 4001");
+                        if(!typedCode) demoteAccount(target.providerId,target.account.optString("id"),
+                                System.currentTimeMillis()+ACCOUNT_DEMOTE_MS);
+                    }
                     if (last.ok) {
                         success = true;
                         if(request!=null && last.affinitySemanticComplete) request.affinitySemantic.set(true);
@@ -17990,7 +18149,7 @@ public class GatewayServer extends NanoHTTPD {
                         break;
                     }
                     if ("zcode".equals(target.providerId) && last.sent && !last.preSendTransport && last.status!=401 && last.status!=429 && last.status!=403) return last.response;
-                    if ("trae-cn".equals(target.providerId) && last.sent) return last.response;
+                    if ("trae-cn".equals(target.providerId) && last.sent && !last.switchAccount) return last.response;
                     if ("minimax".equals(target.protocol) && last.sent) {
                         if(target.miniLease!=null) minimaxLifecycle().finish(target.miniLease,
                                 last.status<=0?MiniMaxLifecycle.Outcome.UNKNOWN:MiniMaxLifecycle.Outcome.REJECTED,REST_FAIL_MS);
@@ -19248,6 +19407,46 @@ public class GatewayServer extends NanoHTTPD {
     /** 其它失败（5xx/网络/403/404/408）：短暂回避 */
     private static final long REST_FAIL_MS = 30L * 1000L;
 
+    /** 账号级故障后的降级保持：无码 401/5xx 也记，避免下一请求按优先度重新撞回坏号。 */
+    private static final long ACCOUNT_DEMOTE_MS = 15L * 60L * 1000L;
+    /** Trae 4008/5900000 额度不足：比无码故障保持更久，避免每次新请求都先撞空号。 */
+    private static final long TRAE_CREDIT_DEMOTE_MS = 30L * 60L * 1000L;
+    /** refresh 吊销（12153）不会自愈，长封到次日，只能重登恢复。 */
+    private static final long ACCOUNT_REVOKED_DEMOTE_MS = 24L * 60L * 60L * 1000L;
+    private java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil;
+    private synchronized java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil() {
+        if (accountDemoteUntil == null) accountDemoteUntil = new java.util.concurrent.ConcurrentHashMap<>();
+        return accountDemoteUntil;
+    }
+    private static String accountDemoteKey(String provider, String accountId) {
+        return (provider == null ? "" : provider) + ":" + (accountId == null ? "" : accountId);
+    }
+    private static String refreshCandidateId(JSONObject account, String storedIdentity) {
+        String id = account == null ? "" : account.optString("id", "").trim();
+        if (id.isEmpty() && storedIdentity != null && storedIdentity.startsWith("id:"))
+            id = storedIdentity.substring(3);
+        return id;
+    }
+    private void demoteAccount(String provider, String accountId, long until) {
+        if (accountId == null || accountId.isEmpty()) return;
+        accountDemoteUntil().merge(accountDemoteKey(provider, accountId), until, Math::max);
+    }
+    private void clearAccountDemote(String provider, String accountId) {
+        if (accountId == null || accountId.isEmpty()) return;
+        accountDemoteUntil().remove(accountDemoteKey(provider, accountId));
+    }
+    private long accountDemoteRemaining(RouteTarget target) {
+        if (target == null || target.account == null) return 0;
+        String id = target.account.optString("id", "");
+        if (id.isEmpty()) return 0;
+        String key = accountDemoteKey(target.providerId, id);
+        Long until = accountDemoteUntil().get(key);
+        if (until == null) return 0;
+        long left = until - System.currentTimeMillis();
+        if (left <= 0) { accountDemoteUntil().remove(key, until); return 0; }
+        return left;
+    }
+
     private static String exceptionMessageChain(Throwable e) {
         if (e == null) return "";
         StringBuilder sb = new StringBuilder();
@@ -19725,7 +19924,7 @@ public class GatewayServer extends NanoHTTPD {
         if (r == null) return out;
         r.callObservation=out.callObservation;
         out.ok = r.ok;
-        out.sent = r.sent; out.executionUnknown=r.executionUnknown;
+        out.sent = r.sent; out.executionUnknown=r.executionUnknown; out.switchAccount=r.switchAccount;
         out.workBuddyAuthRejected=r.workBuddyAuthRejected;
         out.localRejection=r.localRejection; out.protocolFailure=r.protocolFailure;out.safeZcodeRejection=r.safeZcodeRejection;out.stopFallback=r.stopFallback;
         out.zcodeModelQuota=r.zcodeModelQuota;
@@ -20843,6 +21042,7 @@ public class GatewayServer extends NanoHTTPD {
                         payload.put("tool_choice",new JSONObject().put("type","function").put("function",new JSONObject().put("name",encodedChoice)));
                     harnessReport=new WorkBuddyHarnessPolicy.Report();
                     payload=WorkBuddyRequestPolicy.transform(payload, true, harnessReport);
+                    WorkBuddyPolicy.injectOfficialBodyFields(payload, "workbuddy-ai".equals(target.providerId));
                     RequestContext context=REQUEST_CONTEXT.get();
                     if(context!=null && !context.authScope.isEmpty() && target.apiKey!=null && !target.apiKey.isEmpty()
                             && target.upstreamModel!=null && payload.optJSONArray("tools")!=null) {
@@ -21038,8 +21238,7 @@ public class GatewayServer extends NanoHTTPD {
                 conn.setRequestProperty(header.getKey(),header.getValue());
             }
             if ("raccoon".equals(target.providerId)) {
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-                conn.setRequestProperty("Accept", "text/event-stream, application/json");
+                RaccoonOfficialHeaders.apply(conn);
                 conn.setRequestProperty("X-RACCOON-Call-Kind", "session_turn");
                 String racSession = raccoonSessionId(target, U_SESSION.get(), payload);
                 if (!racSession.isEmpty()) {
@@ -23952,6 +24151,11 @@ public class GatewayServer extends NanoHTTPD {
         if(traeSettlements==null)traeSettlements=new TraeSettlement();
         return traeSettlements;
     }
+    /** 排队最长等多少秒就按优先度换号；<=0 关闭。默认 0（关闭）：排队不换号，只把队列位置显示给客户端。 */
+    private long traeQueueWaitMs() {
+        int seconds = configJson.optInt("traeQueueWaitSeconds", 0);
+        return seconds <= 0 ? 0 : seconds * 1000L;
+    }
     // Derive opaque, installation-scoped identifiers without persisting conversation text.
     private String traeSessionId(String account, String explicit, JSONObject payload) throws Exception {
         String kind="named", seed=explicit;
@@ -24111,6 +24315,7 @@ public class GatewayServer extends NanoHTTPD {
         }
         HttpURLConnection conn; OutboundLimiter.Ticket ticket; TraeStream stream; TraeUsage usage;
         int status, upstreamHttp; String code, body, plan; boolean retry; TraeProtocol.UpstreamError error;
+        boolean queueTimeout;
     }
     private void traeRelease(TraeCall call,RequestContext req,boolean closeStream) {
         if(call==null) return;
@@ -24148,7 +24353,18 @@ public class GatewayServer extends NanoHTTPD {
             boolean ideClient=Boolean.TRUE.equals(meta.opt(TraeModels.IDE_CLIENT)) && TraeAuth.supportsIdeCatalog(account);
             for(Map.Entry<String,String> h:TraeAuth.headers(account,ideClient).entrySet()) call.conn.setRequestProperty(h.getKey(),h.getValue());
             call.conn.setRequestProperty("Accept","text/event-stream");call.conn.setRequestProperty("Accept-Encoding","gzip");call.conn.setRequestProperty("Connection","close");
-            byte[] bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8); call.conn.setFixedLengthStreamingMode(bytes.length);
+            byte[] bytes;
+            // The official desktop client encrypts this body (AES-256-GCM, x-request-pin/x-requested-at);
+            // plaintext on the helper endpoint is what upstream flags with 4011. Loopback fixtures stay plain.
+            if(traeTestOrigin==null && !TraeAuth.hasFixtureBase() && configJson.optBoolean("traeBodyEncrypt", true)) {
+                TraeBodyCrypto.Encrypted sealed=TraeBodyCrypto.encrypt(body.toString(), System.currentTimeMillis()/1000L);
+                call.conn.setRequestProperty("x-request-pin", sealed.requestPin);
+                call.conn.setRequestProperty("x-requested-at", sealed.requestedAt);
+                bytes=sealed.bodyBase64.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            } else {
+                bytes=body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            call.conn.setFixedLengthStreamingMode(bytes.length);
             if(req!=null){req.check();req.attach(call.conn);}
             // Open TCP/TLS before marking the request sent so connect/TLS failures stay clearly unsent.
             call.conn.connect();
@@ -24187,18 +24403,28 @@ public class GatewayServer extends NanoHTTPD {
             call.usage=new TraeUsage(row);
             call.stream=new TraeStream(input,payload.optJSONArray("tools"),requested,req,call.usage,body.optInt("max_tokens",0),structured);
             if(settlement!=null)call.stream.settleWith(settlement);
+            // 排队超时：排队是流内事件（queue_begin/request_wait_in_queue）。有的上游只发 queue_begin
+            // 不发 position 就静默，prime() 会阻塞在 read() 里。给流一个队期限，next() 用 ready() 轮询到点抛
+            // QueueTimeout —— 这样不依赖 position 通知也能在 20 秒内换号。
+            long queueBudgetMs = traeQueueWaitMs();
+            if (queueBudgetMs > 0 && req != null) queueBudgetMs = Math.min(queueBudgetMs, Math.max(0L, req.remainingMillis() - 1000));
+            call.stream.queueBudget(queueBudgetMs);
             // Inspect the first semantic event before committing HTTP 200.
             try { call.stream.prime(); }
             catch(TraeProtocol.UpstreamError rejected) { call.error=rejected; call.retry=traeWrongFunction(rejected.code) && traeMayTryNext(req); }
+            catch(TraeStream.QueueTimeout expired) { call.queueTimeout=true; }
             return call;
         } catch(Exception e) { traeRelease(call,req,true); throw e; }
         catch(Error e) { traeRelease(call,req,true); throw e; }
     }
     static final class TraeRateHistory {
         private static final long LONG_LIMIT = 30 * 60_000L;
+        // 4011 常几秒就自愈：第一次只锁 5 秒，连着再犯才逐级拉长，封顶 120 秒。
+        // 之前一上来就锁 120 秒（30 分钟后还跳 1800 秒），一次 4011 就把全账号池锁死。
+        private static final int[] COOLDOWN_SECONDS = {5, 10, 20, 30, 60, 120};
         private long previousAsk = -1;
-        private long firstRefusal = -1;
         private boolean afterIdle;
+        private int streak;
 
         synchronized void asked(long now) {
             afterIdle = previousAsk >= 0 && now - previousAsk >= LONG_LIMIT;
@@ -24206,12 +24432,13 @@ public class GatewayServer extends NanoHTTPD {
         }
 
         synchronized int refused(long now) {
-            if (firstRefusal < 0) firstRefusal = afterIdle ? now - LONG_LIMIT : now;
-            return now - firstRefusal >= LONG_LIMIT ? 1800 : 60;
+            if (afterIdle) { streak = 0; afterIdle = false; }
+            streak = Math.min(streak + 1, COOLDOWN_SECONDS.length);
+            return COOLDOWN_SECONDS[streak - 1];
         }
 
         synchronized void answered() {
-            firstRefusal = -1;
+            streak = 0;
             afterIdle = false;
         }
     }
@@ -24237,11 +24464,17 @@ public class GatewayServer extends NanoHTTPD {
     private void markTraeCreditLimit(Attempt out,String id,boolean refused) {
         long now=System.currentTimeMillis();
         long end=traeCredits().until(id,now,refused);
-        if(end==0) return;
+        if(end==0) {
+            // 上游明确回了 4008（额度用完）：就算没有余额读数作证（不设 resets_at），
+            // 本次也要按优先度换下一个账号，否则会一直怼同一个空号。
+            if(refused) out.switchAccount=true;
+            return;
+        }
         out.status=429;
         out.traeCreditReset=end;
         out.retryAfter=Long.toString((end-now+999)/1000);
         out.body="Trae 当前账号可用额度已耗尽（code 4008），请在北京时间次日 00:00 后签到，或补充额度后刷新余额";
+        out.switchAccount=true;
     }
 
     private void markTraeRateLimit(Attempt attempt, String account, String code) {
@@ -24250,7 +24483,8 @@ public class GatewayServer extends NanoHTTPD {
         int seconds = traeRateHistory(account).refused(now);
         traeRateUntil().put(account, now + seconds * 1000L);
         attempt.retryAfter = Integer.toString(seconds);
-        if (seconds == 1800) {
+        attempt.switchAccount = true;
+        if (seconds >= 120) {
             attempt.body = "Trae 账号持续受限，建议 30 分钟后再试，重新登录通常无效（code 4011）";
         }
     }
@@ -24266,170 +24500,327 @@ public class GatewayServer extends NanoHTTPD {
         return errorResponseWithDetail(out.status, detail);
     }
 
+    /** One v5 attempt with a fixed run_context.agent_type. Returns null while it is safe to abandon. */
+    private static byte[] traeV5WireBody(HttpURLConnection conn,JSONObject body,boolean encrypt) throws Exception {
+        String text=body.toString();
+        if(!encrypt) return text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        TraeBodyCrypto.Encrypted sealed=TraeBodyCrypto.encrypt(text,System.currentTimeMillis()/1000L);
+        conn.setRequestProperty("X-Request-Pin",sealed.requestPin);
+        conn.setRequestProperty("X-Requested-At",sealed.requestedAt);
+        return sealed.bodyBase64.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private java.util.Map<String, JSONObject> liveTraeQueueMap;
+    private synchronized java.util.Map<String, JSONObject> liveTraeQueueMap() {
+        if (liveTraeQueueMap == null) liveTraeQueueMap = new java.util.concurrent.ConcurrentHashMap<>();
+        return liveTraeQueueMap;
+    }
+
+    private Attempt forwardTraeV5Once(RouteTarget target,JSONObject payload,boolean stream,String requested,
+                                      PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
+                                      String agentType,boolean ownsContext,long firstByteBudgetMs,TraeResponseFormat format) {
+        Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
+        HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false, primed=false;
+        java.util.List<HttpURLConnection> contConns=new java.util.ArrayList<>();
+        try {
+            JSONObject account=traeControl().lease(target.account.optString("id"),req);
+            JSONObject all=account.optJSONObject("modelMeta");
+            JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
+            String displayName=meta==null?"":meta.optString("modelName","");
+            boolean maxMode=meta!=null && meta.optBoolean("maxMode",false);
+            String modelKey=maxMode && !meta.optString("base","").isEmpty()?meta.optString("base"):target.upstreamModel;
+            String imgOrigin=traeTestOrigin==null?TraeAuth.MODEL_HOST:traeTestOrigin;
+            TraeV5.Prepared prepared;
+            try {
+                java.util.List<String> curImgs=TraeV5.currentTurnImageUrls(payload);
+                java.util.List<String> imageIds=new java.util.ArrayList<>();
+                for(String u:curImgs) imageIds.add(TraeV5.uploadImageForAccount(account,u,imgOrigin,
+                        u2->(req==null?NetworkPolicy.capture():req.network).openHttp(u2)));
+                prepared=TraeV5.prepare(payload,account,modelKey,displayName,agentType,maxMode,imageIds);
+            } catch(Exception badInput) {
+                String bm=badInput.getMessage()==null?"Trae v5 请求内容不受支持":badInput.getMessage();
+                boolean imgFail=bm.startsWith("图片上传失败");
+                out.ok=false; out.status=imgFail?502:400; out.localRejection=!imgFail; out.protocolFailure=false;
+                out.body=bm;
+                out.response=traeErrorResponse(out,new JSONArray());
+                return out;
+            }
+            Object mt=payload.has("max_completion_tokens")?payload.opt("max_completion_tokens"):payload.opt("max_tokens");
+            int requestedMax=mt instanceof Number?((Number)mt).intValue():0;
+            // v5 线上请求体原本不携带顶层 max_tokens（那是旧 v3 字段）：只作为本地完成上限判断，绝不写进 v5 body，
+            // 避免部分模型后端收到未知字段直接回 HTTP 500 / code 5900000。
+            int outputLimit=requestedMax;
+            String origin=traeTestOrigin==null?TraeAuth.MODEL_HOST:traeTestOrigin;
+            boolean encryptBody=traeTestOrigin==null && !TraeAuth.hasFixtureBase() && configJson.optBoolean("traeBodyEncrypt",true);
+            conn=(req==null?NetworkPolicy.capture():req.network).openHttp(origin+"/api/agent/v5/generate");
+            conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
+            conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
+            conn.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
+            for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) conn.setRequestProperty(h.getKey(),h.getValue());
+            conn.setRequestProperty("Accept-Encoding","gzip"); conn.setRequestProperty("Connection","close");
+            // The official 3.4.x client seals v5 bodies too (X-Request-Pin / X-Requested-At, AES-256-GCM);
+            // upstream decrypts when the pin headers are present and still accepts plaintext without them.
+            byte[] bytes=traeV5WireBody(conn,prepared.body,encryptBody); conn.setFixedLengthStreamingMode(bytes.length);
+            if(req!=null){req.check();req.attach(conn);}
+            conn.connect();
+            if(req!=null)req.check();
+            out.sent=true;
+            try(OutputStream os=conn.getOutputStream()){os.write(bytes);}
+            int status=conn.getResponseCode();
+            if(status<200||status>=300) {
+                String text=traeBodyText(conn,true);
+                String code="";
+                try {
+                    JSONObject err=new JSONObject(text);
+                    Object raw=err.opt("code");
+                    if(raw!=null && raw!=JSONObject.NULL) code=String.valueOf(raw).trim();
+                    if(code.isEmpty() || "0".equals(code)) {
+                        JSONObject detail=err.optJSONObject("error");
+                        if(detail!=null && detail.opt("code")!=null) code=String.valueOf(detail.opt("code")).trim();
+                    }
+                } catch(Exception ignored) { }
+                String body="Trae v5 请求失败（HTTP "+status+(code.isEmpty()?"":"，code "+code)+"）";
+                int mapped=status==429?429:(status>=400&&status<500?status:502);
+                Attempt failed=traeV5Fail(out,target.account.optString("id"),mapped,body,code);
+                if(!failed.accountExhausted && status!=408) failed.agentTypeRetryable=true;
+                return failed;
+            }
+            String ct=conn.getContentType(); String lower=ct==null?"":ct.toLowerCase(java.util.Locale.ROOT);
+            if(!lower.contains("text/event-stream")) return traeV5Fail(out,target.account.optString("id"),502,"Trae v5 返回了非流式响应","");
+            InputStream in=conn.getInputStream(); String enc=conn.getContentEncoding();
+            if("gzip".equalsIgnoreCase(enc)) in=new java.util.zip.GZIPInputStream(in);
+            else if(enc!=null && !enc.isEmpty() && !"identity".equalsIgnoreCase(enc)) return traeV5Fail(out,target.account.optString("id"),502,"Trae v5 响应编码不支持","");
+            // v5 internal tools (ExperienceRecall / ToolSearch) are not the client's tools: auto-answer
+            // them with a synthetic tool result on the same context_id and keep reading (max 2 hops).
+            final JSONObject contTurn=prepared.body.getJSONObject("turn");
+            TraeV5.Continuation continuation=body->{
+                try {
+                HttpURLConnection c=(req==null?NetworkPolicy.capture():req.network).openHttp(origin+"/api/agent/v5/generate");
+                c.setInstanceFollowRedirects(false); c.setRequestMethod("POST"); c.setDoOutput(true);
+                c.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
+                c.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
+                for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) c.setRequestProperty(h.getKey(),h.getValue());
+                c.setRequestProperty("Accept-Encoding","gzip"); c.setRequestProperty("Connection","close");
+                byte[] bb=traeV5WireBody(c,body,encryptBody); c.setFixedLengthStreamingMode(bb.length);
+                if(req!=null){req.check();req.attach(c);}
+                c.connect();
+                try(OutputStream os=c.getOutputStream()){os.write(bb);}
+                int st=c.getResponseCode();
+                if(st<200||st>=300){ try{c.disconnect();}catch(Exception ignored){} throw new IOException("v5 continuation HTTP "+st); }
+                InputStream ci=c.getInputStream(); String cenc=c.getContentEncoding();
+                if("gzip".equalsIgnoreCase(cenc)) ci=new java.util.zip.GZIPInputStream(ci);
+                contConns.add(c);
+                return ci;
+                } catch(IOException ioe){ throw ioe; }
+                catch(Exception e){ throw new IOException(e); }
+            };
+            final UsageLedger.Row qRow=U_ROW.get();
+            TraeUsage usage=new TraeUsage(qRow);
+            boolean noTools=TraeV5.toolChoiceNone(payload);
+            final String[] qKeyBox=new String[1];
+            final long[] qRunStart=new long[1];
+            final long qTs=qRow!=null && qRow.t>0?qRow.t:System.currentTimeMillis();
+            java.util.function.BiConsumer<Integer,Boolean> qListener=(pos,active)->{
+                long nowMs=System.currentTimeMillis();
+                if(active) {
+                    if(qRunStart[0]==0) qRunStart[0]=nowMs;
+                    if(liveTraeQueueMap().size()<64) {
+                        String key=(qRow!=null && qRow.requestId!=null?qRow.requestId:"q")+":"+target.upstreamModel;
+                        qKeyBox[0]=key;
+                        liveTraeQueueMap().put(key,new JSONObject()
+                            .put("timestamp",qTs).put("model",target.upstreamModel).put("provider","trae-cn").put("channel","v5")
+                            .put("accountId",target.account==null?"":target.account.optString("id"))
+                            .put("statusCode",200).put("queueActive",true).put("queuePosition",pos==null?-1:pos)
+                            .put("queueStartAt",qRunStart[0]).put("queueWaitMs",nowMs-qRunStart[0]).put("durationMs",nowMs-qRunStart[0])
+                            .put("usageSource","unknown"));
+                    }
+                    if(qRow!=null && pos!=null && pos>0) qRow.traeQueuePos=pos;
+                    if(qRow!=null) recordRowSseEvent(qRow,"request_wait_in_queue");
+                } else {
+                    if(qKeyBox[0]!=null) liveTraeQueueMap().remove(qKeyBox[0]);
+                    if(qRow!=null && qRunStart[0]>0) { qRow.traeQueueMs+=Math.max(0L,nowMs-qRunStart[0]); qRunStart[0]=0; }
+                }
+            };
+            TraeV5.EventStream evStream=new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools,noTools,TraeV5.buildFollowUpBody(prepared.body));
+            evStream.onQueueListener(qListener);
+            ts=new TraeStream(evStream,
+                    noTools?null:payload.optJSONArray("tools"),requested,req,usage,outputLimit,format==null?null:format.output(mask,configJson.optJSONObject("middleware")));
+            ts.firstByteBudget(firstByteBudgetMs);
+            try { ts.prime(); }
+            catch(TraeProtocol.UpstreamError rejected) {
+                Attempt failed=traeV5Fail(out,target.account.optString("id"),rejected.status,rejected.safeMessage+"（code "+rejected.code+"）",rejected.code);
+                if("50200".equals(rejected.code)) {
+                    // 本地合成的「运行失败/空响应/补问后仍无正文」：run 已在原账号跑完，绝不换通道或换号重放。
+                    failed.switchAccount=false; failed.protocolFailure=true; failed.agentTypeRetryable=false;
+                } else if(!failed.accountExhausted) {
+                    // prime() 阶段首个语义事件即被拒绝（尚未输出任何 token）：允许换下一个 agent_type 自救。
+                    failed.agentTypeRetryable=true;
+                }
+                return failed;
+            }
+            primed=true;
+            // 排队超时换号：Trae 的排队是流内事件（queue_begin / request_wait_in_queue），不是失败状态。
+            long queueBudget=traeQueueWaitMs();
+            if(queueBudget>0 && req!=null) queueBudget=Math.min(queueBudget,Math.max(0L,req.remainingMillis()-1000));
+            if(queueBudget>0 && ts.queueWaiting() && !ts.awaitQueueStart(queueBudget)) {
+                recordRowFailureMeta(U_ROW.get(),"read_response_body","queue_timeout","queue_timeout");
+                Attempt queued=trav5QueueFail(out,target.account.optString("id"),queueBudget);
+                return queued;
+            }
+            usage.serve();
+            if(stream) {
+                Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(ts,requested,mask,guard,conn,false)
+                        :streamForwardResponse(ts,mask,guard,conn,out.modelRef,false);
+                final TraeStream heldStream=ts; final HttpURLConnection connRef=conn; final java.util.List<HttpURLConnection> contRefs=contConns;
+                Runnable release=()->{try{heldStream.close();}catch(IOException ignored){}try{connRef.disconnect();}catch(Exception ignored){}for(HttpURLConnection c:contRefs){try{c.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(c);}if(req!=null)req.detach(connRef);if(ownsContext)req.close();};
+                if(req!=null)req.onClose(release);
+                response.setData(new OutboundStream(response.getData(),release,req));
+                response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
+            }
+            JSONObject result=ts.aggregate();
+            String text2=PrivacyMasker.unmaskText(result.toString(),mask);
+            JSONObject modified=new JSONObject(text2); JSONArray choices=modified.optJSONArray("choices");
+            JSONObject message=choices==null?null:choices.optJSONObject(0).optJSONObject("message");
+            JSONObject mw=configJson.optJSONObject("middleware");
+            if(message!=null) {String content=message.optString("content",""); String[] transformed=Middleware.applyThinkTags(content,message.optString("reasoning_content",""),mw);content=transformed[0];message.put("reasoning_content",transformed[1]);
+                if(Middleware.wordGuardEnabled(mw))content=Middleware.maskWords(content,mw); message.put("content",content);out.textOut=content;out.reasoningOut=message.optString("reasoning_content","");}
+            out.response=newFixedLengthResponse(Status.OK,"application/json; charset=UTF-8",toAnthropicBodyIfNeeded(modified.toString(),requested,false));
+            addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
+            out.ok=true;out.status=200;return out;
+        } catch(TraeProtocol.UpstreamError e) {
+            Attempt failed=traeV5Fail(out,target.account==null?"":target.account.optString("id"),e.status,e.safeMessage+"（code "+e.code+"）",e.code);
+            // aggregate() 阶段失败：已经出字/有语义输出后绝不换通道或换号重放。
+            failed.switchAccount=false; failed.protocolFailure=true; failed.agentTypeRetryable=false;
+            return failed;
+        } catch(Exception e) {
+            out.transportKind=FailureLayers.transportName(e);
+            boolean preSendNetwork=!out.sent && !"other".equals(out.transportKind) && !"none".equals(out.transportKind);
+            // 请求一旦发出后发生超时/断流 IOException 结果未知，绝不换通道重发（防重复扣费）；
+            // 换 agent_type 自救仅限上游明确回了 HTTP 非 2xx 或显式错误事件的拒绝（见 agentTypeRetryable）。
+            out.ok=false; out.status=(out.sent||preSendNetwork)?502:400; out.localRejection=!out.sent && !preSendNetwork; out.protocolFailure=out.sent;
+            if(preSendNetwork) out.switchAccount=true;
+            String m=e.getMessage(); out.body=(m==null||m.isEmpty())?(preSendNetwork?"Trae 上游连接失败，请稍后重试":"Trae v5 请求失败"):m;
+            out.response=traeErrorResponse(out,new JSONArray());
+            return out;
+        } finally { if(!handoff){ if(ts!=null)try{ts.close();}catch(IOException ignored){} if(conn!=null)try{conn.disconnect();}catch(Exception ignored){} for(HttpURLConnection c:contConns){try{c.disconnect();}catch(Exception ignored){}if(req!=null)req.detach(c);} if(req!=null&&conn!=null)req.detach(conn); } }
+    }
+
+    /**
+     * Trae CN 唯一通道：POST /api/agent/v5/generate（X-Harness: true）。
+     * 按 agent_type 依次尝试；失败时按错误码处理：4011 记限流冷却并换号、4008/5900000 记额度耗尽并换号。
+     * 注意：v5 的输入流是 TraeV5.EventStream（没重写 ready()，恒 false），
+     * 所以 firstByte 预算必须传 0L（不做 reader.ready() 轮询），否则每次都会空等到超时。
+     */
     private Attempt forwardTrae(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                 PrivacyMasker.Session mask,ContextGuard.Result guard) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
+        if(target.account==null) { out.status=400; out.body="Trae account missing"; out.response=errorResponse(400,out.body); return out; }
+        { UsageLedger.Row cr=U_ROW.get(); if(cr!=null) cr.channel="v5"; }
         final boolean ownsContext=REQUEST_CONTEXT.get()==null;
-        final RequestContext req=ownsContext?new RequestContext("trae-probe",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get(); TraeCall call=null; boolean handoff=false;
+        final RequestContext req=ownsContext?new RequestContext("trae-v5",NetworkPolicy.capture(),60000):REQUEST_CONTEXT.get();
+        String selectedAccount=target.account.optString("id");
         JSONArray rejections=new JSONArray();
         try {
-            if(target.account==null) throw new IOException("account missing");
-            String selectedAccount=target.account.optString("id");
             Long rateUntil=traeRateUntil().get(selectedAccount);
             if(rateUntil!=null && rateUntil>System.currentTimeMillis()) {
-                out.status=429;out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";out.response=errorResponse(429,out.body);out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));return out;
-            }
-            markTraeCreditLimit(out,selectedAccount,false);
-            if(out.traeCreditReset>0) {
-                out.localRejection=true;
-                out.response=traeErrorResponse(out,rejections);
-                out.response.addHeader("Retry-After",out.retryAfter);
+                out.status=429; out.switchAccount=true; out.body="Trae 上游限流冷却中，请稍后重试（code 4011）";
+                out.response=errorResponse(429,out.body);
+                out.response.addHeader("Retry-After",Long.toString((rateUntil-System.currentTimeMillis()+999)/1000));
                 return out;
             }
-            JSONObject account=traeControl().lease(selectedAccount,req);
-            JSONObject all=account.optJSONObject("modelMeta"); JSONObject meta=all==null?null:all.optJSONObject(target.upstreamModel);
-            if(meta==null) {
-                out.status=409; out.localRejection=true;
-                out.body="Trae 当前账号缺少该模型的目录信息，请先同步模型并检查账号权限";
-                out.response=errorResponse(409,out.body);return out;
+            Attempt credit=new Attempt(); credit.providerId=target.providerId; credit.modelRef=target.providerId+"/"+target.upstreamModel;
+            markTraeCreditLimit(credit,selectedAccount,false);
+            if(credit.traeCreditReset>0) {
+                credit.localRejection=true;
+                credit.response=traeErrorResponse(credit,rejections);
+                credit.response.addHeader("Retry-After",credit.retryAfter);
+                return credit;
             }
-            String sid=traeSessionId(account.optString("id"),U_SESSION.get(),payload);
-            if(payload.has("metadata")) { if(!(payload.opt("metadata") instanceof JSONObject))throw new IOException("invalid local metadata");payload.remove("metadata"); }
-            if(payload.has("stream_options")) {JSONObject options=payload.optJSONObject("stream_options");if(options==null || (options.has("include_usage") && !options.isNull("include_usage") && !(options.opt("include_usage") instanceof Boolean)))throw new IOException("unsupported stream options");payload.remove("stream_options");}
-            JSONObject nativeRequest=NATIVE_REQUEST.get();
-            if (nativeRequest!=null) TraeResponseFormat.projectMessagesFormat(nativeRequest,payload);
-            TraeResponseFormat format=TraeResponseFormat.from(payload);
-            JSONObject middleware=configJson.optJSONObject("middleware");
-            JSONArray levels=meta.optJSONArray("levels");
-            List<String> functions=traeFunctions(meta.optString("function"),account.optString("id"));
-            TraeSettlement.Turn settlement=traeTestOrigin==null
-                    ?traeSettlements().begin(selectedAccount+":"+account.optString("generation")+":"+sid):null;
-            if(settlement!=null)req.onClose(settlement::close);
-            int bestRejectedPriority=-1, bestRejectedStatus=0; String bestRejectedBody=null;
-            boolean traeSignInRenewed=false;
-            for(int i=0;i<functions.size();i++) {
-                String function=functions.get(i);
-                // A cancelled or expired request sends no further candidate.
-                if(i>0) req.check();
-                final JSONObject activeTraeAccount=account;
-                if (i == 0) traeRateHistory(selectedAccount).asked(System.currentTimeMillis());
-                call=traeSend(target,payload,activeTraeAccount,meta,sid,levels,function,requested,req,out,
-                        format==null?null:format.output(mask,middleware),settlement==null?null:
-                            usage->settlement.settle(usage,req,budget->TraeAuth.sessionSettlement(activeTraeAccount,sid,req,budget)));
-                int rejectionPriority = -1;
-                if (call.error!=null || call.stream==null) {
-                    String code=call.error==null?call.code:call.error.code;
-                    int rStatus=call.error!=null?call.error.status:call.status;
-                    if (rStatus==401 && !traeSignInRenewed
-                            && (traeTestOrigin==null || TraeAuth.hasFixtureBase())
-                            && !activeTraeAccount.optString("refresh","").trim().isEmpty()
-                            && req.mayContinueAfterRejection()) {
-                        traeSignInRenewed=true;
-                        try {
-                            JSONObject renewed=traeControl().lease(selectedAccount,req,true,activeTraeAccount.optString("token",""));
-                            if (renewed!=null && !renewed.optString("token","").isEmpty()
-                                    && !renewed.optString("token","").equals(activeTraeAccount.optString("token",""))) {
-                                traeRelease(call,req,true); call=null;
-                                account=renewed; target.account=renewed; target.apiKey=renewed.optString("token","");
-                                rejections=new JSONArray(); bestRejectedPriority=-1; bestRejectedStatus=0; bestRejectedBody=null;
-                                i=-1;
-                                continue;
-                            }
-                        } catch (Exception ignored) { }
-                    }
-                    JSONObject rejection=new JSONObject().put("http_status",call.upstreamHttp);
-                    // Catalog values come from upstream. Only the fixed function names are public diagnostics.
-                    for (String known : TRAE_FUNCTIONS) {
-                        if (known.equals(function)) { rejection.put("function", known); break; }
-                    }
-                    if (code!=null && code.matches("[0-9]{1,32}")) rejection.put("code",code);
-                    rejections.put(rejection);
-                    String rPlan=call.error!=null?call.error.plan:(call.plan==null?"":call.plan);
-                    String rBody=call.error!=null?(call.error.safeMessage+"（code "+call.error.code+"）"):call.body;
-                    rejectionPriority=rStatus==401?4:(rStatus==403 && !rPlan.isEmpty())?3:rStatus==429?2:("4001".equals(code)||"4023".equals(code))?0:1;
-                    if(rejectionPriority>bestRejectedPriority){bestRejectedPriority=rejectionPriority;bestRejectedStatus=rStatus;bestRejectedBody=rBody;}
+            java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
+            types.add(TraeV5.agentType(target.upstreamModel));
+            types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
+            // response_format 与 max_tokens 在任何上游字节发出前本地校验，失败直接 400 不发包。
+            TraeResponseFormat format;
+            try {
+                format=TraeResponseFormat.from(payload);
+                Object mt=payload.has("max_completion_tokens")?payload.opt("max_completion_tokens"):payload.opt("max_tokens");
+                if(mt!=null && mt!=JSONObject.NULL) {
+                    if(!(mt instanceof Number)||!Double.isFinite(((Number)mt).doubleValue())
+                            ||((Number)mt).doubleValue()!=Math.rint(((Number)mt).doubleValue())
+                            ||((Number)mt).doubleValue()<1||((Number)mt).doubleValue()>Integer.MAX_VALUE)
+                        throw new IOException("invalid max_tokens");
                 }
-                boolean more=i+1<functions.size();
-                if(call.retry && more) { traeRelease(call,req,true); call=null; continue; }
-                if (rejectionPriority >= 0 && bestRejectedPriority > rejectionPriority) {
-                    out.status=bestRejectedStatus; out.body=bestRejectedBody;
-                    out.response=traeErrorResponse(out,rejections); return out;
-                }
-                if(call.error!=null) throw call.error;
-                if(call.stream==null) {
-                    out.status=call.status; out.body=call.body;
-                    if(out.status==429 && "4008".equals(call.code)) markTraeCreditLimit(out,selectedAccount,true);
-                    markTraeRateLimit(out, selectedAccount, call.code);
-                    out.response=traeErrorResponse(out,rejections);
-                    if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);
-                    return out;
-                }
-                traeRateHistory(selectedAccount).answered();
-                call.usage.serve();
-                traeServedFunction().put(account.optString("id"),function);
-                // Trae reasoning cannot be signed as native Anthropic thinking. Never emit
-                // blocks that the client cannot replay on the same Messages route.
-                if(stream) {
-                    Response response=wantsAnthropicOut()?streamForwardAnthropicResponse(call.stream,requested,mask,guard,call.conn,false):streamForwardResponse(call.stream,mask,guard,call.conn,out.modelRef,format!=null);
-                    final OutboundLimiter.Ticket held=call.ticket; final HttpURLConnection connection=call.conn;
-                    Runnable release=()->{held.close();if(req!=null)req.detach(connection);connection.disconnect();if(ownsContext)req.close();};
-                    if(req!=null)req.onClose(release);
-                    response.setData(new OutboundStream(response.getData(),release,req));
-                    call.addWarnings(response);
-                    response.addHeader("X-Magpie-Served-By",out.modelRef);out.response=response;handoff=true;out.ok=true;out.status=200;return out;
-                }
-                JSONObject result=call.stream.aggregate();
-                String text=PrivacyMasker.unmaskText(result.toString(),mask);
-                // The shared middleware handles response strings in both plain and streaming paths.
-                JSONObject modified=new JSONObject(text); JSONArray choices=modified.optJSONArray("choices");
-                JSONObject message=choices==null?null:choices.optJSONObject(0).optJSONObject("message");
-                JSONObject mw=configJson.optJSONObject("middleware");
-                if(message!=null && format==null) {String content=message.optString("content",""); String[] transformed=Middleware.applyThinkTags(content,message.optString("reasoning_content",""),mw);content=transformed[0];message.put("reasoning_content",transformed[1]);
-                    if(Middleware.wordGuardEnabled(mw))content=Middleware.maskWords(content,mw); message.put("content",content);out.textOut=content;out.reasoningOut=message.optString("reasoning_content","");}
-                out.affinitySemanticComplete=affinitySemanticComplete(modified.toString(),"openai");
-                out.response=newFixedLengthResponse(Status.OK,"application/json; charset=UTF-8",toAnthropicBodyIfNeeded(modified.toString(),requested,false));
-                addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
-                call.addWarnings(out.response);
-                out.ok=true;out.status=200;return out;
+            } catch(Exception invalidParam) {
+                out.status=400; out.localRejection=true; out.ok=false;
+                out.body="Trae v5 参数无效："+(invalidParam.getMessage()==null?"response_format/max_tokens":invalidParam.getMessage());
+                out.response=errorResponse(400,out.body); return out;
             }
-            throw new IOException("no Trae function candidate");
-        } catch(TraeResponseFormat.InvalidOutput invalid) {
-            recordRowFailureMeta(U_ROW.get(), "read_response_body", "protocol");
-            out.status=502;out.body=invalid.getMessage();out.ok=false;out.protocolFailure=true;out.stopFallback=true;
-        } catch(TraeProtocol.UpstreamError e) {
-            recordCallReply(U_ROW.get(), e.status, null, null);
-            recordRowFailureMeta(U_ROW.get(), "read_response_body", "http_rejection");
-            UsageLedger.Row trRow = U_ROW.get();
-            if (trRow != null && e.code != null && !e.code.isEmpty()) trRow.upstreamErrorCode = e.code;
-            out.status=e.status;out.body=e.safeMessage+"（code "+e.code+"）";out.ok=false;
-            if (target.account != null && out.status==429 && "4008".equals(e.code))
-                markTraeCreditLimit(out,target.account.optString("id"),true);
-            if (target.account != null) markTraeRateLimit(out, target.account.optString("id"), e.code);
-        } catch(OutboundRejected e) {
-            recordRowFailureMeta(U_ROW.get(), "outbound_admission", "local_rejection");
-            out.localRejection=!out.sent;out.status=e.status;out.body="Trae outbound admission rejected";
+            JSONObject v5Payload=payload;
+            if(format!=null) {
+                JSONArray tools=payload.optJSONArray("tools");
+                boolean nativeTools=tools!=null && tools.length()>0 && !TraeV5.toolChoiceNone(payload);
+                JSONArray msgs=new JSONArray().put(new JSONObject().put("role","system").put("content",format.instruction(nativeTools)));
+                JSONArray orig=payload.optJSONArray("messages");
+                for(int i=0;orig!=null&&i<orig.length();i++) msgs.put(orig.opt(i));
+                v5Payload=new JSONObject(payload.toString()).put("messages",msgs);
+            }
+            // 记录每次真实发起前的时间，让 4011 阶梯冷却能在空闲 30 分钟后识别并重置阶梯。
+            traeRateHistory(selectedAccount).asked(System.currentTimeMillis());
+            Attempt last=null;
+            for(String type:types) {
+                if(req!=null) req.check();
+                Attempt a=forwardTraeV5Once(target,v5Payload,stream,requested,mask,guard,req,type,ownsContext,0L,format);
+                if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); clearAccountDemote("trae-cn",selectedAccount); return a; }
+                if(a!=null) last=a;
+                // 仅未产出任何语义输出前的明确拒绝/首包前失败允许换下一个 agent_type；
+                // 已出字后的失败（protocolFailure）与账号级额度/鉴权/限流（accountExhausted）绝不在这一个号上换通道重发。
+                if(a==null || !a.agentTypeRetryable) return a;
+            }
+            if(last==null) {
+                out.status=502; out.body="Trae v5 未返回可用结果"; out.ok=false;
+                out.response=errorResponse(502,out.body); return out;
+            }
+            return last;
         } catch(Exception e) {
-            out.transportKind = FailureLayers.transportName(e);
-            boolean preSendNetwork = !out.sent && !"other".equals(out.transportKind) && !"none".equals(out.transportKind);
-            out.status=(out.sent || preSendNetwork)?502:400;out.localRejection=!out.sent && !preSendNetwork;out.protocolFailure=out.sent;
-            String phase = out.sent ? "read_response_body" : preSendNetwork ? "open_connection" : "request_preparation";
-            recordRowFailureMeta(U_ROW.get(), phase, out.transportKind);
-            UsageLedger.Row trErrRow = U_ROW.get();
-            String exMsg = e.getMessage();
-            String safeExMsg = exMsg == null ? "" : scrubDiagnosticText(exMsg, trErrRow == null ? null : trErrRow.activeSecrets).replaceAll("[\\r\\n]+", " ");
-            if (safeExMsg.length() > 120) safeExMsg = safeExMsg.substring(0, 120);
-            emitDiagnosticLog(true, "trae_forward_error reqId=" + (trErrRow == null || trErrRow.requestId == null ? "" : trErrRow.requestId)
-                    + " sent=" + out.sent + " phase=" + phase + " transport=" + out.transportKind + " ex=" + e.getClass().getSimpleName() + " msg=" + safeExMsg);
-            String detail=e.getMessage();
-            // Adapter validation messages are generated locally. Do not echo request values or upstream text.
-            if(!out.sent && !preSendNetwork && detail!=null && detail.startsWith("Trae protocol:")) {
-                String safeDetail = detail.replaceAll("[^A-Za-z0-9 _.,:()\\[\\]/-]", "?");
-                out.body="Trae 本地请求校验失败："+safeDetail.substring(0,Math.min(180,safeDetail.length()));
+            out.status=502; out.body="Trae v5 请求失败"; out.ok=false;
+            out.response=errorResponse(502,out.body); return out;
+        } finally { if(ownsContext) req.close(); }
+    }
+
+    private Attempt trav5QueueFail(Attempt out,String accountId,long queueBudget) {
+        out.ok=false; out.status=429; out.switchAccount=true; out.queueTimeout=true; out.retryAfter="1";
+        out.body="Trae 排队超过 "+(queueBudget/1000)+" 秒，按优先度换下一个账号";
+        out.response=traeErrorResponse(out,new JSONArray());
+        out.response.addHeader("Retry-After",out.retryAfter);
+        return out;
+    }
+
+    /** v5 失败时把错误码映射成 429 换号（4011 限流 / 4008、5900000 额度耗尽）。 */
+    private Attempt traeV5Fail(Attempt out,String accountId,int status,String body,String code) {
+        out.ok=false; out.status=status; out.body=body;
+        if("4011".equals(code)) {
+            out.status=429; out.body="Trae 上游限流（code 4011），按优先度换下一个账号";
+            out.accountExhausted=true;
+            markTraeRateLimit(out,accountId,code);
+        } else if("4008".equals(code)) {
+            out.accountExhausted=true;
+            markTraeCreditLimit(out,accountId,true);
+            // 4008 本身不能证明当日额度耗尽（不写 resets_at），但足以跨请求降级，
+            // 否则下一请求按优先度仍会先撞同一个空号，再跳到低优先级账号。
+            demoteAccount("trae-cn",accountId,System.currentTimeMillis()+TRAE_CREDIT_DEMOTE_MS);
+            if(out.traeCreditReset==0) {
+                out.status=429; out.switchAccount=true;
+                out.body="Trae 当前账号额度不足（code 4008），已降至低优先级保持 30 分钟，按优先度换下一个账号";
             }
-            else if(preSendNetwork)out.body="Trae 上游连接失败，请稍后重试";
-            else out.body=out.sent?"Trae response incomplete or execution outcome unknown; request was not replayed":"Trae request unsupported or account unavailable; synchronize models or sign in again";
-        } finally {if(!handoff){traeRelease(call,req,true);if(ownsContext)req.close();}}
-        out.response=traeErrorResponse(out,rejections);if(out.retryAfter!=null)out.response.addHeader("Retry-After",out.retryAfter);return out;
+        } else if(status==401 || status==402 || status==403 || status==429) {
+            // 鉴权/额度/限流属于账号级问题：不在同一个号上换 4 个 agent_type 空转，直接交外层按优先度换下一个号。
+            out.switchAccount=true; out.accountExhausted=true;
+        } else if(status>=500) {
+            // 上游 HTTP 5xx 明确拒绝：先由内部按 agentTypeRetryable 尝试其它通道，全失败再由外层换号。
+            out.switchAccount=true;
+        }
+        out.response=traeErrorResponse(out,new JSONArray());
+        return out;
     }
 
     private CatPawAuth.CatalogConnectionFactory catPawCatalogForTests;
@@ -24926,6 +25317,12 @@ public class GatewayServer extends NanoHTTPD {
         boolean affinitySemanticComplete;
         boolean ok;
         boolean sent;
+        /** 排队超时或 4011 限流：本次请求按优先度换下一个账号，不是终态失败。 */
+        boolean switchAccount;
+        /** 账号级失败（4011 限流 / 4008、5900000 额度耗尽 / 401、403 鉴权）：同一账号不再换 agent_type 重试。 */
+        boolean accountExhausted;
+        /** 这次失败是 v3 排队超时（只有它值得给 v5 兜底设首次出字预算）。 */
+        boolean queueTimeout;
         /** 异常发生在 conn.getOutputStream() 建连/TLS 握手完成之前（尚未写出任何请求字节）。 */
         boolean preSendTransport;
         /** 异常链明确命中本机代理不可达或中间 TLS 记录损坏（bad record MAC / EPROTO / proxyconnect / socks connect）。 */
@@ -24937,6 +25334,8 @@ public class GatewayServer extends NanoHTTPD {
         boolean redirected;
         boolean localRejection;
         boolean protocolFailure; // A received but unusable response must never trigger automatic fallback.
+        /** 尚未产出任何语义流内容时的明确拒绝/首包前失败：换下一个 agent_type 不会重放已产出内容。 */
+        boolean agentTypeRetryable;
         UpstreamFailure failure;
         Response response;
         int status;
@@ -25569,7 +25968,7 @@ public class GatewayServer extends NanoHTTPD {
     private List<RouteTarget> accountCandidates(RouteTarget selected) {
         List<RouteTarget> result=new ArrayList<>();result.add(selected);
         if(selected.account==null || selected.commercialCandidates!=null
-                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity").contains(selected.protocol)
+                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity","trae").contains(selected.protocol)
                 || java.util.Arrays.asList("raccoon","loomy","cline").contains(selected.providerId))return result;
         JSONObject provider=getProviderById(selected.providerId);if(provider==null)return result;
         List<JSONObject> slots=new ArrayList<>(AccountPoolPolicy.routingAccounts(provider));

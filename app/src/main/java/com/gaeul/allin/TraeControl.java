@@ -85,6 +85,7 @@ public final class TraeControl implements AutoCloseable {
                 JSONObject cloned=copy(host.config()); JSONObject target=provider(cloned);
                 JSONObject clean=copy(next);clean.remove("_traeEpoch");
                 if(a.has("label"))clean.put("label",a.opt("label"));else clean.remove("label");
+                if(a.has("priority"))clean.put("priority",a.opt("priority"));else clean.remove("priority");
                 target.getJSONArray("accounts").put(i,clean); rebuild(target); live();
                 if(!host.save(cloned)) throw new IOException("account save failed");
                 next.put("_traeEpoch",host.accountEpoch(id));
@@ -283,6 +284,8 @@ public final class TraeControl implements AutoCloseable {
                 if(status.opt("checked_in") instanceof Boolean) safe.put("checked_in",status.optBoolean("checked_in"));
                 for(String key:new String[]{"credits","extra_credits"}) { Object v=status.opt(key); if(v instanceof Number) { double d=((Number)v).doubleValue(); if(!Double.isNaN(d) && !Double.isInfinite(d) && d>=0) safe.put(key,v); } }
                 out.put("status",safe);if(safe.has("credits"))out.put("credits",safe.opt("credits")); }
+            Object credit=raw.opt("credit");
+            if(credit instanceof Number && ((Number)credit).doubleValue()>0) out.put("credit",credit);
             return out;
         }
     }

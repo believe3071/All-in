@@ -164,7 +164,8 @@ public final class WorkBuddyConversationHttpTest {
             for(int i=0;i<(bound?4:3);i++){
                 VendorPolicyGatewayHttpTest.Result r=VendorPolicyGatewayHttpTest.post(gw,"/v1/chat/completions",
                         VendorPolicyGatewayHttpTest.body(site+"/"+model,stream),session);
-                check(r.status==(all&&i>0?401:200),variant+" turn "+i+" got "+r.status+" sends="+sends);
+                int want=all?(i==0?200:(i==1?401:429)):200;
+                check(r.status==want,variant+" turn "+i+" got "+r.status+" sends="+sends);
             }
             String expected=twice?"AARBBB":all?"AAB":refreshOk?"AARRR":bound?"AABBB":"ABBB";
             check(expected.equals(sends.toString()),variant+" expected "+expected+" got "+sends);

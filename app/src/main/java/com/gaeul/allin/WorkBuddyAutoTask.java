@@ -51,7 +51,7 @@ final class WorkBuddyAutoTask {
     private static final String DESKTOP_COMMIT_CN = "ecace0f7028166695994300182295329b8b95449";
     private static final long DESKTOP_RELEASE_DATE_CN = 1794502169764L;
     private static final String DESKTOP_UA_CN = WorkBuddyPolicy.agent(false);
-    private static final String DESKTOP_CLIENT_PLATFORM = "windows";
+    private static final String DESKTOP_CLIENT_PLATFORM = WorkBuddyPolicy.CLIENT_PLATFORM;
     private static final String DESKTOP_CLIENT_PRODUCT = "WorkBuddy";
     private static final String MP_PLATFORM = "miniprogram";
     private static final String LIGHTHOUSE_EXPERT_ID = "ex_2cvvUZQhDyeJ";
