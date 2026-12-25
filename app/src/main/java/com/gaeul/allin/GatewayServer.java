@@ -24503,7 +24503,7 @@ public class GatewayServer extends NanoHTTPD {
                                       PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
                                       String agentType,boolean ownsContext,long firstByteBudgetMs,TraeResponseFormat format) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
-        HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false;
+        HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false, primed=false;
         java.util.List<HttpURLConnection> contConns=new java.util.ArrayList<>();
         try {
             JSONObject account=traeControl().lease(target.account.optString("id"),req);
@@ -24521,11 +24521,11 @@ public class GatewayServer extends NanoHTTPD {
                 out.response=traeErrorResponse(out,new JSONArray());
                 return out;
             }
-            int catalogMax=meta==null?0:meta.optInt("maxOutput",0);
             Object mt=payload.has("max_completion_tokens")?payload.opt("max_completion_tokens"):payload.opt("max_tokens");
             int requestedMax=mt instanceof Number?((Number)mt).intValue():0;
-            int outputLimit=catalogMax>0?(requestedMax>0?Math.min(requestedMax,catalogMax):catalogMax):requestedMax;
-            if(outputLimit>0) prepared.body.put("max_tokens",outputLimit);
+            // v5 线上请求体原本不携带顶层 max_tokens（那是旧 v3 字段）：只作为本地完成上限判断，绝不写进 v5 body，
+            // 避免部分模型后端收到未知字段直接回 HTTP 500 / code 5900000。
+            int outputLimit=requestedMax;
             String origin=traeTestOrigin==null?TraeAuth.MODEL_HOST:traeTestOrigin;
             boolean encryptBody=traeTestOrigin==null && !TraeAuth.hasFixtureBase() && configJson.optBoolean("traeBodyEncrypt",true);
             conn=(req==null?NetworkPolicy.capture():req.network).openHttp(origin+"/api/agent/v5/generate");
@@ -24557,7 +24557,9 @@ public class GatewayServer extends NanoHTTPD {
                 } catch(Exception ignored) { }
                 String body="Trae v5 请求失败（HTTP "+status+(code.isEmpty()?"":"，code "+code)+"）";
                 int mapped=status==429?429:(status>=400&&status<500?status:502);
-                return traeV5Fail(out,target.account.optString("id"),mapped,body,code);
+                Attempt failed=traeV5Fail(out,target.account.optString("id"),mapped,body,code);
+                if(!failed.accountExhausted && status!=408) failed.agentTypeRetryable=true;
+                return failed;
             }
             String ct=conn.getContentType(); String lower=ct==null?"":ct.toLowerCase(java.util.Locale.ROOT);
             if(!lower.contains("text/event-stream")) return traeV5Fail(out,target.account.optString("id"),502,"Trae v5 返回了非流式响应","");
@@ -24596,10 +24598,16 @@ public class GatewayServer extends NanoHTTPD {
             try { ts.prime(); }
             catch(TraeProtocol.UpstreamError rejected) {
                 Attempt failed=traeV5Fail(out,target.account.optString("id"),rejected.status,rejected.safeMessage+"（code "+rejected.code+"）",rejected.code);
-                // 已进入流内的失败（非 4011/4008 账号额度/限流）：不在其他账号自动重放已发请求。
-                if(failed.status>=500 && !"4011".equals(rejected.code)){failed.switchAccount=false;failed.protocolFailure=true;}
+                if("50200".equals(rejected.code)) {
+                    // 本地合成的「运行失败/空响应/补问后仍无正文」：run 已在原账号跑完，绝不换通道或换号重放。
+                    failed.switchAccount=false; failed.protocolFailure=true; failed.agentTypeRetryable=false;
+                } else if(!failed.accountExhausted) {
+                    // prime() 阶段首个语义事件即被拒绝（尚未输出任何 token）：允许换下一个 agent_type 自救。
+                    failed.agentTypeRetryable=true;
+                }
                 return failed;
             }
+            primed=true;
             // 排队超时换号：Trae 的排队是流内事件（queue_begin / request_wait_in_queue），不是失败状态。
             long queueBudget=traeQueueWaitMs();
             if(queueBudget>0 && req!=null) queueBudget=Math.min(queueBudget,Math.max(0L,req.remainingMillis()-1000));
@@ -24630,11 +24638,14 @@ public class GatewayServer extends NanoHTTPD {
             out.ok=true;out.status=200;return out;
         } catch(TraeProtocol.UpstreamError e) {
             Attempt failed=traeV5Fail(out,target.account==null?"":target.account.optString("id"),e.status,e.safeMessage+"（code "+e.code+"）",e.code);
-            if(failed.status>=500 && !"4011".equals(e.code)){failed.switchAccount=false;failed.protocolFailure=true;}
+            // aggregate() 阶段失败：已经出字/有语义输出后绝不换通道或换号重放。
+            failed.switchAccount=false; failed.protocolFailure=true; failed.agentTypeRetryable=false;
             return failed;
         } catch(Exception e) {
             out.transportKind=FailureLayers.transportName(e);
             boolean preSendNetwork=!out.sent && !"other".equals(out.transportKind) && !"none".equals(out.transportKind);
+            // 请求一旦发出后发生超时/断流 IOException 结果未知，绝不换通道重发（防重复扣费）；
+            // 换 agent_type 自救仅限上游明确回了 HTTP 非 2xx 或显式错误事件的拒绝（见 agentTypeRetryable）。
             out.ok=false; out.status=(out.sent||preSendNetwork)?502:400; out.localRejection=!out.sent && !preSendNetwork; out.protocolFailure=out.sent;
             if(preSendNetwork) out.switchAccount=true;
             String m=e.getMessage(); out.body=(m==null||m.isEmpty())?(preSendNetwork?"Trae 上游连接失败，请稍后重试":"Trae v5 请求失败"):m;
@@ -24710,13 +24721,9 @@ public class GatewayServer extends NanoHTTPD {
                 Attempt a=forwardTraeV5Once(target,v5Payload,stream,requested,mask,guard,req,type,ownsContext,0L,format);
                 if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); clearAccountDemote("trae-cn",selectedAccount); return a; }
                 if(a!=null) last=a;
-                // 请求一旦发出（a.sent），超时/断流/非 400·404·422 拒绝或协议失败都绝不换 agent_type 重发
-                // （重发会生成新 agent_run_id，上游已扣额度时造成重复扣费）；仅 400/404/422 模型/通道拒绝
-                // 且非本地参数拒绝时允许尝试下一个 agent_type。
-                boolean retryAgentType=a!=null && a.sent && !a.localRejection && !a.accountExhausted
-                        && !a.switchAccount && !a.protocolFailure && !a.queueTimeout
-                        && (a.status==400 || a.status==404 || a.status==422);
-                if(!retryAgentType) return a;
+                // 仅未产出任何语义输出前的明确拒绝/首包前失败允许换下一个 agent_type；
+                // 已出字后的失败（protocolFailure）与账号级额度/鉴权/限流（accountExhausted）绝不在这一个号上换通道重发。
+                if(a==null || !a.agentTypeRetryable) return a;
             }
             if(last==null) {
                 out.status=502; out.body="Trae v5 未返回可用结果"; out.ok=false;
@@ -24754,8 +24761,11 @@ public class GatewayServer extends NanoHTTPD {
                 out.status=429; out.switchAccount=true;
                 out.body="Trae 当前账号额度不足（code 4008），已降至低优先级保持 30 分钟，按优先度换下一个账号";
             }
-        } else if(status==401 || status==402 || status==403 || status==429 || status>=500) {
-            // 保留原有的报错自动换号：鉴权/额度/限流/上游 5xx 都按优先度换下一个账号。
+        } else if(status==401 || status==402 || status==403 || status==429) {
+            // 鉴权/额度/限流属于账号级问题：不在同一个号上换 4 个 agent_type 空转，直接交外层按优先度换下一个号。
+            out.switchAccount=true; out.accountExhausted=true;
+        } else if(status>=500) {
+            // 上游 HTTP 5xx 明确拒绝：先由内部按 agentTypeRetryable 尝试其它通道，全失败再由外层换号。
             out.switchAccount=true;
         }
         out.response=traeErrorResponse(out,new JSONArray());
@@ -25273,6 +25283,8 @@ public class GatewayServer extends NanoHTTPD {
         boolean redirected;
         boolean localRejection;
         boolean protocolFailure; // A received but unusable response must never trigger automatic fallback.
+        /** 尚未产出任何语义流内容时的明确拒绝/首包前失败：换下一个 agent_type 不会重放已产出内容。 */
+        boolean agentTypeRetryable;
         UpstreamFailure failure;
         Response response;
         int status;

@@ -278,6 +278,7 @@ public final class ForkMainBugfixRegressionTest {
         final AtomicInteger modeCalls = new AtomicInteger();
         final List<String> bodies = new ArrayList<>();
         volatile String mode = "ok";
+        volatile int failFirst;
         volatile Throwable failure;
 
         V5Upstream() throws Exception {
@@ -321,6 +322,7 @@ public final class ForkMainBugfixRegressionTest {
                 synchronized (bodies) { bodies.add(body); }
                 count.incrementAndGet();
                 String m = mode;
+                synchronized (this) { if (failFirst > 0) { failFirst--; m = "err-5900000"; } }
                 int mc = modeCalls.incrementAndGet();
                 int status = 200;
                 String ct = "text/event-stream";
@@ -348,6 +350,7 @@ public final class ForkMainBugfixRegressionTest {
                                 + "event: output_text_delta\ndata: {\"delta\":\"纯文本回答\"}\n\n" + rc;
                         break;
                     case "http401": status = 401; ct = "application/json"; out = "{\"code\":1001,\"message\":\"bad token\"}"; break;
+                    case "err-5900000": status = 500; ct = "application/json"; out = "{\"code\":5900000,\"message\":\"backend busy\"}"; break;
                     case "rate4011": out = "event: error\ndata: {\"code\":4011,\"message\":\"rate limit\"}\n\n"; break;
                     default: out = "event: output_text_delta\ndata: {\"delta\":\"你好\"}\n\n" + rc;
                 }
@@ -516,7 +519,7 @@ public final class ForkMainBugfixRegressionTest {
                 check((up.count.get() - before) == 1, "tool_choice:none single upstream run");
                 String wire = up.bodies.get(up.bodies.size() - 1);
                 JSONObject wireBody = new JSONObject(wire);
-                check(wireBody.optInt("max_tokens") == 123, "max_tokens reaches v5 body: " + wireBody.opt("max_tokens"));
+                check(!wireBody.has("max_tokens"), "max_tokens must NOT be injected into v5 body (breaks some model backends)");
                 JSONObject runContext = wireBody.getJSONObject("run_context");
                 check(!runContext.has("capabilities"), "tool_choice:none omits capabilities from v5 run_context");
                 String sentText = wireBody.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content");
@@ -547,6 +550,25 @@ public final class ForkMainBugfixRegressionTest {
                 up.mode = "not-json"; before = up.count.get();
                 r = chatFresh(gw, simpleChat(false).put("response_format", new JSONObject().put("type", "json_object")));
                 check(r.status != 200 && (up.count.get() - before) == 1, "json_object non-JSON rejected without fake 200/retry: " + r.status);
+
+                // Transient HTTP 500 / code 5900000 explicit rejection must recover by trying the next agent_type.
+                up.mode = "ok"; up.failFirst = 1; before = up.count.get();
+                r = chat(gw, simpleChat(false));
+                check(r.status == 200 && r.body.contains("你好") && (up.count.get() - before) == 2,
+                        "5900000 on first agent_type recovers on second agent_type once: " + r.status + " calls=" + (up.count.get() - before));
+                String wireFirst = up.bodies.get(up.bodies.size() - 2);
+                String wireSecond = up.bodies.get(up.bodies.size() - 1);
+                String at1 = new JSONObject(wireFirst).getJSONObject("run_context").getJSONObject("agent").getString("agent_type");
+                String at2 = new JSONObject(wireSecond).getJSONObject("run_context").getJSONObject("agent").getString("agent_type");
+                check(!at1.equals(at2) && !new JSONObject(wireSecond).has("max_tokens"),
+                        "recovery used a different agent_type and clean v5 body without max_tokens");
+
+                // Persistent 5900000 must be bounded (only the 3 distinct agent_types, never unbounded).
+                up.mode = "err-5900000"; before = up.count.get();
+                r = chat(gw, simpleChat(false));
+                check(r.status != 200 && (up.count.get() - before) == 3,
+                        "persistent 5900000 tries bounded distinct agent_types (3) then stops: status=" + r.status + " calls=" + (up.count.get() - before));
+                up.mode = "ok"; up.failFirst = 0;
 
                 // 4011 ladder records ask time and stops inner retry on the account.
                 up.mode = "rate4011"; before = up.count.get();
