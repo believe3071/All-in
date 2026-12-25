@@ -132,7 +132,9 @@ public final class ForkMainBugfixRegressionTest {
         } finally {
             dummy.close();
         }
-        String dashboard = new String(Files.readAllBytes(Path.of("app/src/main/assets/dashboard.html")), StandardCharsets.UTF_8);
+        Path dashPath = Files.exists(Path.of("src/main/assets/dashboard.html"))
+                ? Path.of("src/main/assets/dashboard.html") : Path.of("app/src/main/assets/dashboard.html");
+        String dashboard = new String(Files.readAllBytes(dashPath), StandardCharsets.UTF_8);
         check(dashboard.contains("raccoonClaimable=a.provider==='raccoon'&&a.claimPossible===true&&a.retryBlocked!==true"),
                 "raccoonClaimable respects retryBlocked");
     }
