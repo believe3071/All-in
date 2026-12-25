@@ -16808,7 +16808,7 @@ public class GatewayServer extends NanoHTTPD {
         RouteTarget live=new RouteTarget();live.providerId=candidate.providerId;live.baseUrl=candidate.baseUrl;
         live.upstreamModel=candidate.upstreamModel;live.account=current;live.apiKey=storedAccess(current);
         if(!preferred.equals(affinityAccountTarget(live)))return false;
-        return workBuddyAuthWait(live)==0 && accountRefusalWait(live)==0 && workBuddyQuotaReset(live,System.currentTimeMillis())==0;
+        return workBuddyAuthWait(live)==0 && accountRefusalWait(live)==0;
     }
     private java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals;
     private synchronized java.util.concurrent.ConcurrentHashMap<String,Long> conversationRefusals() {
@@ -16845,7 +16845,7 @@ public class GatewayServer extends NanoHTTPD {
         if(java.util.Arrays.asList("trae-cn","doubao-work","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
         long now=System.currentTimeMillis();String hint=attempt.retryAfter;
         if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
-        long until=auth ? now+REST_FAIL_MS : Math.min(now+CooldownFeedback.MAX_MS,
+        long until=auth ? now+REST_FAIL_MS : Math.min(now+CooldownFeedback.MAX_RESET_MS,
                 Math.max(CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS),
                         CooldownFeedback.upstreamResetAt(attempt.body,now)));
         java.util.concurrent.ConcurrentHashMap<String,Long> holds=conversationRefusals();
@@ -17637,8 +17637,6 @@ public class GatewayServer extends NanoHTTPD {
         Attempt last = null;
         RouteTarget lastTarget = null;
         long earliest = Long.MAX_VALUE;
-        long earliestWorkBuddyReset = Long.MAX_VALUE;
-        RouteTarget earliestWorkBuddyTarget = null;
         boolean skippedAntigravityDisabled = false;
         RouteTarget disabledAntigravityTarget = null;
         boolean authHeld=false;
@@ -17712,15 +17710,6 @@ public class GatewayServer extends NanoHTTPD {
                         }
                         long wait=accountRefusalWait(candidate);
                         if(wait>0) {cooled=true;earliest=Math.min(earliest,quotaCheckAt+wait);it.remove();continue;}
-                    }
-                    long reset = workBuddyQuotaReset(candidate, quotaCheckAt);
-                    if (reset > 0) {
-                        if (reset < earliestWorkBuddyReset) {
-                            earliestWorkBuddyReset = reset;
-                            earliestWorkBuddyTarget = candidate;
-                        }
-                        it.remove();
-                        if (!enabled) { remaining.clear(); break; }
                     }
                     if (!enabled) break;
                 }
@@ -18019,26 +18008,6 @@ public class GatewayServer extends NanoHTTPD {
                         }
                         ATTEMPT_LEASE.remove();
                     }
-                    if (!last.ok && WorkBuddyQuotaCooldown.window(target.providerId, target.upstreamModel) != null) {
-                        long observedAt = System.currentTimeMillis();
-                        if (last.workBuddyQuotaReset == 0 && last.sent && !last.executionUnknown && !last.localRejection) {
-                            long reset = WorkBuddyQuotaCooldown.resetAt(last.status, last.body, observedAt);
-                            if (reset > 0) {
-                                workBuddyQuota().observe(workBuddyQuotaKey(target), reset, observedAt);
-                                last.workBuddyQuotaReset = reset;
-                            }
-                        }
-                        if (last.workBuddyQuotaReset > 0) {
-                            if (last.workBuddyQuotaReset < earliestWorkBuddyReset) {
-                                earliestWorkBuddyReset = last.workBuddyQuotaReset;
-                                earliestWorkBuddyTarget = target;
-                            }
-                            if (last.response != null) try { last.response.close(); } catch (IOException ignored) { }
-                            last.response = null;
-                            if (!enabled) { remaining.clear(); }
-                            break;
-                        }
-                    }
                     boolean skipBare429Cooldown = false;
                     if (!last.ok && !last.localRejection && target != null && "antigravity".equals(target.providerId)
                             && AntigravityAuth.isBare429(last.status, last.retryAfter, last.body)
@@ -18196,13 +18165,6 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
             break;
-            }
-            if (earliestWorkBuddyReset != Long.MAX_VALUE && (last == null || last.workBuddyQuotaReset > 0)) {
-                terminalStatus = 429;
-                terminalError = workBuddyQuotaMessage(earliestWorkBuddyReset);
-                lastTarget = earliestWorkBuddyTarget;
-                logical.terminalErrorCode = "workbuddy_model_quota_exhausted";
-                return workBuddyQuotaResponse(earliestWorkBuddyReset, terminalError, guardResult);
             }
             if (exhausted) {
                 terminalStatus = 503; terminalError = "Upstream attempt budget exhausted";
@@ -19573,44 +19535,6 @@ public class GatewayServer extends NanoHTTPD {
         }
     }
 
-    private WorkBuddyQuotaCooldown workBuddyQuota;
-    private synchronized WorkBuddyQuotaCooldown workBuddyQuota() {
-        if (workBuddyQuota == null) workBuddyQuota = new WorkBuddyQuotaCooldown();
-        return workBuddyQuota;
-    }
-
-    private static String workBuddyQuotaKey(RouteTarget target) {
-        if (target == null || target.commercialCandidates != null) return null;
-        String window = WorkBuddyQuotaCooldown.window(target.providerId, target.upstreamModel);
-        if (window == null) return null;
-        return window + "/" + CredentialIdentity.credential(target.providerId, target.baseUrl, null, target.account, target.apiKey);
-    }
-
-    private long workBuddyQuotaReset(RouteTarget target, long now) {
-        String key = workBuddyQuotaKey(target);
-        return key == null ? 0 : workBuddyQuota().active(key, now);
-    }
-
-    private static String workBuddyQuotaMessage(long reset) {
-        return "WorkBuddy 模型额度已用尽，预计 "
-                + new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.ROOT)
-                        .format(new java.util.Date(reset)) + " 恢复";
-    }
-
-    private Response workBuddyQuotaResponse(long reset, String message, ContextGuard.Result guard) {
-        long seconds = (Math.max(0, reset - System.currentTimeMillis()) + 999) / 1000;
-        JSONObject error = new JSONObject().put("type", "quota_exceeded").put("code", "workbuddy_model_quota_exhausted")
-                .put("message", message).put("retry_after", seconds).put("cooldown_until", reset)
-                .put("cooldown_source", "upstream_reset");
-        Response response = newFixedLengthResponse(Status.TOO_MANY_REQUESTS, "application/json; charset=UTF-8",
-                new JSONObject().put("type", "error").put("error", error).toString());
-        addCorsHeaders(response);
-        applyGuardHeaders(response, guard);
-        response.addHeader("Retry-After", Long.toString(seconds));
-        response.addHeader("X-AllIn-Cooldown-Until", Long.toString(reset));
-        return response;
-    }
-
     private long rateSweepAfter;
     private java.util.concurrent.ConcurrentHashMap<String,Long> clientRateCooldowns;
     private synchronized java.util.concurrent.ConcurrentHashMap<String,Long> clientRateCooldowns() {
@@ -19808,7 +19732,7 @@ public class GatewayServer extends NanoHTTPD {
         if(t==null||ms<=0)return;
         long now = System.currentTimeMillis();
         sweepExpiredRateCooldowns(now);
-        long until = now + Math.min(ms,CooldownFeedback.MAX_MS);
+        long until = now + Math.min(ms,CooldownFeedback.MAX_RESET_MS);
         String key=restKeyOf(t);long actual=clientRateCooldowns().merge(key,until,Math::max);
         if(actual==until)rememberCooldownEvidence(key,origin);
     }
@@ -20401,20 +20325,6 @@ public class GatewayServer extends NanoHTTPD {
                                    String requestedModel, PrivacyMasker.Session maskSession,
                                    ContextGuard.Config guardCfg, ContextGuard.Result guardResult,
                                    boolean hasFallback) {
-        long reset = workBuddyQuotaReset(target, System.currentTimeMillis());
-        if (reset > 0) {
-            RecentUsageScheduler.Lease lease = ATTEMPT_LEASE.get();
-            if (lease != null) lease.cancel();
-            Attempt out = new Attempt();
-            out.workBuddyQuotaReset = reset;
-            out.localRejection = true;
-            out.status = 429;
-            out.providerId = target.providerId;
-            out.modelRef = target.providerId + "/" + target.upstreamModel;
-            out.body = workBuddyQuotaMessage(reset);
-            out.response = workBuddyQuotaResponse(reset, out.body, guardResult);
-            return out;
-        }
         if (target.raccoonRefreshDeferred && preflightRateWait(target) == 0 && !prepareRaccoonAccount(target)) {
             RecentUsageScheduler.Lease lease = ATTEMPT_LEASE.get();
             if (lease != null) lease.cancel();
