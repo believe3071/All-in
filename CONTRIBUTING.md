@@ -4,42 +4,43 @@
 
 ## 协作者的权利
 
-- 可以：向仓库推送自己的分支、提交 Pull Request、提 Issue、评论和参与讨论、Review 他人的 PR；在 PR 获得批准后自行合并。
-- 不可以：直接推送或强推 main 分支、删除 main、创建/移动/删除任何 tag、修改仓库设置、管理协作者、修改或删除已发布的 Release。
-- main 分支受保护：所有改动必须经 PR 合并，必须获得所有者批准（CODEOWNERS 审核），新推送会使已有批准失效，PR 评论必须全部解决后才能合并。
+- 可以：向仓库推送自己的分支、提交 Pull Request、提 Issue、评论和参与讨论、Review 他人的 PR；PR 经批准合并后，可自行触发发版工作流发布正式版（见「发版流程」），并编写更新日志。
+- 不可以：直接推送或强推 main 分支、删除 main、移动或删除已有 tag、修改或删除已发布的 Release、修改仓库设置、管理协作者。
+- main 分支受保护：所有改动必须经 PR 合并，必须获得所有者批准（CODEOWNERS 审核，所有者已授权 Muse 代审代批代合并），新推送会使已有批准失效，PR 评论必须全部解决后才能合并。已有 tag 受保护不可移动/删除，保证历史版本可回退。
 
 ## 提交代码的流程
 
 1. 从最新 main 拉分支，分支名用 feat/、fix/、docs/、refactor/ 等前缀加简短英文描述，如 fix/trae-ua-header。
 2. 只做与任务相关的改动，不要夹带无关重构；不要提交任何密钥、令牌、真实账号凭据或签名材料。
-3. 修改 .github/workflows/、CODEOWNERS、签名与发版相关文件前，必须先在 Issue 中说明并取得所有者明确同意。
+3. 修改 .github/workflows/、CODEOWNERS、签名与发版相关文件前，必须先在 Issue 中说明并取得所有者明确同意；不得削弱签名指纹校验、不得把 Secrets 外带到日志或外部地址。
 4. 提交前自测（JDK 17、Android SDK 37）：
    - ./gradlew offlineTests --no-daemon
    - 涉及面板改动时运行 node scripts/run-dashboard-regressions.cjs
    - ./gradlew assembleDebug --no-daemon 确认能构建
-5. 开 PR 到 main，标题简明，说明必须包含：改动目的；新加了什么、改了什么、减少/删除了什么（文件与功能层面）；测试结果（实际跑了什么、结果如何，没跑的如实说明）；风险与未验证项；关联 Issue 编号。
-6. 收到 Review 意见后在同一分支继续提交修复并回复每条评论；不要新开 PR 替代。批准后用 merge commit 合并（不要 squash），合并后删除自己的分支。
+5. 开 PR 到 main，标题简明，说明必须包含：改动目的；新加了什么、改了什么、减少/删除了什么（文件与功能层面）；测试结果（实际跑了什么、结果如何，没跑的如实说明）；风险与未验证项；关联 Issue 编号。这份说明也是后续更新日志的素材，请写完整。
+6. 收到 Review 意见后在同一分支继续提交修复并回复每条评论；不要新开 PR 替代。无重大问题的 PR 会被批准并以 merge commit 合并（不要 squash），合并后删除自己的分支。
 
 ## 构建说明
 
 - Debug 包：./gradlew assembleDebug
 - 无签名 Release 包仅供自测验证：./gradlew assembleRelease -PunsignedRelease
-- 正式包必须使用所有者的正式签名（证书 SHA-256：34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443），签名密钥由所有者保管，不会提供给协作者，也不要索取。未签名、调试签名或异签名的 APK 用户无法覆盖更新，严禁作为正式版发布或上传到 Release。
-- 版本号在 app/build.gradle 的 versionCode / versionName；非发版 PR 不要擅自升版本号。
+- 正式包使用所有者的正式签名（证书 SHA-256：34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443），签名已放入仓库 Actions Secrets，由发版工作流使用；协作者不要索取、导出或外带签名材料。未签名、调试签名或异签名的 APK 用户无法覆盖更新，严禁作为正式版发布。
+- 版本号在 app/build.gradle 的 versionCode / versionName；发版工作流会在构建时自动递增 versionCode 并生成带运行序号的 versionName，非发版 PR 不要擅自升版本号。
 
-## 申请发版的流程
+## 发版流程（协作者可自主发包）
 
-协作者不能自行打 tag 或发布正式版。需要发版时，按以下方式申请：
+1. 确认要发布的代码已全部合并进 main，并已获得发版批准（所有者或其授权的 Muse 批准即可）。
+2. 打开仓库 Actions 页，手动触发 **Build signed APK** 工作流。触发时在 `release_notes` 输入框填写更新日志（见下），不要留空。
+3. 工作流会自动：跑签到专项测试、递增版本号、用正式签名构建、校验包名与证书指纹、创建 tag 并发布 GitHub Release 并上传 APK。
+4. 发版后确认 Release 页面附件齐全、能正常覆盖安装；有问题立即在 Issue 中报告，不要删除或改动已发布的 Release/tag，修复走新版本。
 
-1. 确认要发布的代码已全部合并进 main，版本号已在 PR 中提升（versionCode 递增、versionName 更新）。
-2. 新开 Issue，标题格式：[发版申请] v<版本号>，内容包含：
-   - 目标版本号（versionName 与 versionCode）
-   - 本版包含的 PR/提交清单
-   - 面向用户的更新说明（新功能、修复、注意事项）
-   - 测试结果与已知问题
-   - 目标提交 SHA（main 上的哪一次提交）
-3. 所有者（或其授权的 Muse）审核通过后，由维护者使用正式签名构建 APK、校验包名与证书指纹、创建 tag 并发布 GitHub Release。协作者不要自行创建 tag 或 Release，不要上传自构建的 APK 作为正式附件。
-4. 发版完成后在申请 Issue 中确认更新可正常覆盖安装，再关闭 Issue。
+## 更新日志怎么写
+
+协作者负责编写更新日志，三个位置都可以写，以发版时填写为准：
+
+- **发版时**：触发工作流时在 `release_notes` 里填面向用户的更新说明，按「新功能 / 修复 / 注意事项」组织，写清用户能感知到的变化，不要只写提交信息。
+- **发版后**：可编辑 Release 说明补写或修正。
+- **PR 里**：PR 说明中的新加/修改/减少清单会被用来核对更新日志是否完整。
 
 ## 沟通约定
 
