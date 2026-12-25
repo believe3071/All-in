@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets;
 
 /** HTTPS authorization-code exchange with bounded IO and no redirect credential forwarding. */
 public final class RaccoonOAuthClient {
-    public static final String AUTH_BASE = "https://www.xiaohuanxiong.com/api/web/auth/v1";
+    public static final String AUTH_BASE = "https://xiaohuanxiong.com/api/web/auth/v1";
     public static final int MAX_RESPONSE_BYTES = 128 * 1024;
     public static final int TIMEOUT_MILLIS = 20000;
 

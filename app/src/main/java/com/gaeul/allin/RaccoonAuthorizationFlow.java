@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Browser authorization-code flow with a loopback callback and strict per-login state validation. */
 public final class RaccoonAuthorizationFlow implements AutoCloseable {
-    public static final String AUTHORIZE_URL = "https://www.xiaohuanxiong.com/code/authorize";
+    public static final String AUTHORIZE_URL = "https://xiaohuanxiong.com/code/authorize";
     public static final String CALLBACK_PATH = "/auth/callback";
     public static final long DEFAULT_TIMEOUT_MILLIS = 10L * 60L * 1000L;
     private static final int MAX_REQUEST_LINE = 8192;

@@ -20,7 +20,7 @@ public final class ProviderEndpointProbeHttpTest {
         check(!ProviderEndpointProbe.supports("https://example.com") && !ProviderEndpointProbe.probe("https://example.com",NetworkPolicy.snapshot()).getBoolean("ok"),"allowlist");
         Map<String, String[]> expected=new LinkedHashMap<>();
         expected.put("workbuddy", new String[]{"GET https://copilot.tencent.com/login?platform=CLI", "OPTIONS https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI", "OPTIONS https://copilot.tencent.com/v2/chat/completions"});
-        expected.put("raccoon", new String[]{"GET https://www.xiaohuanxiong.com/", "GET https://www.xiaohuanxiong.com/api/web/llm/v2/model_catalog", "OPTIONS https://www.xiaohuanxiong.com/api/web/llm/v2/chat/completions"});
+        expected.put("raccoon", new String[]{"GET https://xiaohuanxiong.com/", "GET https://xiaohuanxiong.com/api/web/llm/v2/model_catalog", "OPTIONS https://xiaohuanxiong.com/api/web/llm/v2/chat/completions"});
         expected.put("workbuddy-ai", new String[]{"GET https://www.workbuddy.ai/profile/keys", "OPTIONS https://www.workbuddy.ai/v2/chat/completions"});
         expected.put("trae-cn", new String[]{"GET https://www.trae.cn/", "OPTIONS https://api.trae.cn/trae/api/v3/oauth/ExchangeToken", "OPTIONS https://trae-api-cn.mchost.guru/api/ide/v1/get_detail_param"});
         expected.put("doubao-work", new String[]{"GET https://www.doubao.com/chat/", "OPTIONS https://www.doubao.com/passport/account/info/v2/", "OPTIONS https://www.doubao.com/chat/completion"});

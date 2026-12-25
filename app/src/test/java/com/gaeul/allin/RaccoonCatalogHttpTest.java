@@ -34,7 +34,7 @@ public final class RaccoonCatalogHttpTest {
         NanoHTTPD.Response response=gateway.serve(RoutingSetupOfflineTest.request("127.0.0.1","/api/auth/raccoon/sync-models","POST","{}",null));
         String responseBody=ResponsesGatewayOfflineTest.read(response.getData());
         check(captured[0]!=null,"vendor hook used: "+responseBody);
-        check(captured[0].getURL().toString().equals("https://www.xiaohuanxiong.com/api/web/llm/v2/model_catalog"),"url");
+        check(captured[0].getURL().toString().equals("https://xiaohuanxiong.com/api/web/llm/v2/model_catalog"),"url");
         check(captured[0].getRequestMethod().equals("GET"),"method");
         check("Bearer fixture-token".equals(captured[0].getRequestProperty("Authorization")),"authorization");
         check(captured[0].disconnected,"connection closed");

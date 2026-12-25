@@ -314,7 +314,7 @@ public class GatewayServer extends NanoHTTPD {
             this.status=status; this.text=text; this.json=json; this.complete=complete;
         }
     }
-    private static final String RACCOON_ORIGIN="https://www.xiaohuanxiong.com";
+    private static final String RACCOON_ORIGIN="https://xiaohuanxiong.com";
     // Loomy serves draws beside chat on the same gateway prefix.
     private static final String LOOMY_IMAGES_URL="https://loomyad.xunfei.cn/api/v1/images/generations";
     private static final int LOOMY_IMAGE_MAX_BYTES=24*1024*1024;
@@ -19501,7 +19501,7 @@ public class GatewayServer extends NanoHTTPD {
         } else if ("workbuddy-ai".equals(target.providerId)) {
             host = "www.workbuddy.ai";
         } else if ("raccoon".equals(target.providerId)) {
-            host = "www.xiaohuanxiong.com";
+            host = "xiaohuanxiong.com";
         } else if ("loomy".equals(target.providerId)) {
             host = "loomyad.xunfei.cn";
         } else {
@@ -21070,7 +21070,7 @@ public class GatewayServer extends NanoHTTPD {
                 targetUrl = "https://www.workbuddy.ai/v2/chat/completions";
                 payload.put("stream", true);
             } else if ("raccoon".equals(target.providerId)) {
-                targetUrl = "https://www.xiaohuanxiong.com/api/web/llm/v2/chat/completions";
+                targetUrl = "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions";
                 RaccoonThinking.apply(payload,target.catalogMetadata,target.upstreamModel);
             }
 

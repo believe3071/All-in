@@ -575,7 +575,7 @@ public class LoginActivity extends Activity {
         } else if ("meoo".equals(currentProvider)) {
             webView.loadUrl("https://meoo.com");
         } else if ("raccoon".equals(currentProvider)) {
-            webView.loadUrl("https://www.xiaohuanxiong.com");
+            webView.loadUrl("https://xiaohuanxiong.com");
         } else if ("runable".equals(currentProvider)) {
             webView.loadUrl("https://runable.com");
         } else if ("dangbei".equals(currentProvider)) {
