@@ -35,6 +35,7 @@ jobs:
       - name: Targeted check-in tests
         run: |
           ./gradlew \
+            :app:offlineTest_ForkMainBugfixRegressionTest \
             :app:offlineTest_WorkBuddyCheckinRegressionTest \
             :app:offlineTest_CheckinCenterRegressionTest \
             :app:offlineTest_CheckinGatewayRegressionTest \

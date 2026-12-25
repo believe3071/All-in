@@ -129,7 +129,7 @@ final class CheckinCenter implements AutoCloseable {
         if("failed".equals(outcome)&&!raw.optBoolean("safeToRetry",false)&&raw.optBoolean("claimPossible",true))outcome="unknown";
         boolean denied=Boolean.FALSE.equals(raw.opt("ok"));if(denied&&Arrays.asList("claimed","done","refreshed").contains(outcome))outcome="unknown";
         JSONObject r=new JSONObject().put("outcome",outcome).put("message",label(outcome));
-        for(String field:new String[]{"verified","phase","claimPossible","reasonCode","exceptionType","httpStatus","businessCode","safeToRetry","evidenceType","pagesRead","billsRead","rowsRead","coverageComplete","refreshAcknowledged"})if(raw.has(field))r.put(field,raw.opt(field));
+        for(String field:new String[]{"verified","phase","claimPossible","reasonCode","exceptionType","httpStatus","businessCode","safeToRetry","retryBlocked","evidenceType","pagesRead","billsRead","rowsRead","coverageComplete","refreshAcknowledged"})if(raw.has(field))r.put(field,raw.opt(field));
         if(denied)r.put("verified",false);
         String message=raw.optString("message","");
         if(!message.isEmpty()) {
@@ -267,10 +267,14 @@ final class CheckinCenter implements AutoCloseable {
         return end>0 ? now<end : day(now).equals(record.optString("day"));
     }
 
-    private static boolean qoderBlocked(JSONObject record, JSONObject activity) {
+    private static boolean qoderBlocked(JSONObject record, JSONObject activity, long now) {
         if (record == null || !record.has("fenceId")) return false;
+        // 围栏只在当前领取窗口内有效；legacy_daily_checkin / pro_upgrade 是固定伪 ID，
+        // 过了 fenceEnd（如次日 00:00）后不能再按同名 campaignId 跨日锁死。
+        long fenceEnd = record.optLong("fenceEnd");
+        if (fenceEnd <= now) return false;
         return record.optString("fenceId").equals(activity.optString("campaignId"))
-                || activity.optLong("campaignStart") < record.optLong("fenceEnd");
+                || activity.optLong("campaignStart") < fenceEnd;
     }
 
     private void saveQoder(String key, JSONObject account, long epoch, JSONObject state) throws IOException {
@@ -308,7 +312,7 @@ final class CheckinCenter implements AutoCloseable {
                 if (previous != null && !fingerprint(account).equals(previous.optString("fingerprint"))) previous = null;
                 if (requestedCampaign != null && (previous == null || !"claimable".equals(previous.optString("outcome"))
                         || !requestedCampaign.equals(previous.optString("campaignId")) || !qoderVisible(previous,clock.now())
-                        || qoderBlocked(previous,previous))) throw new IllegalArgumentException("Refresh Qoder campaign first");
+                        || qoderBlocked(previous,previous,clock.now()))) throw new IllegalArgumentException("Refresh Qoder campaign first");
             }
             JSONObject status;
             try {
@@ -317,11 +321,12 @@ final class CheckinCenter implements AutoCloseable {
                 status = QoderCheckin.state("failed","Qoder CN 活动查询失败，请稍后再查");
             }
             String campaign = status.optString("campaignId");
-            boolean blocked = qoderBlocked(previous, status);
-            if (previous != null && previous.has("fenceId")) {
+            long nowMs = clock.now();
+            boolean blocked = qoderBlocked(previous, status, nowMs);
+            if (previous != null && previous.has("fenceId") && previous.optLong("fenceEnd") > nowMs) {
                 status.put("fenceId",previous.optString("fenceId")).put("fenceEnd",previous.optLong("fenceEnd"));
                 if (blocked && !"done".equals(status.optString("outcome"))) {
-                    if (confirmed(previous) && qoderVisible(previous,clock.now())) {
+                    if (confirmed(previous) && qoderVisible(previous,nowMs)) {
                         status = copy(previous).put("message","本轮已确认领取，保留此前的官方结果");
                     } else {
                         status.put("outcome","unknown").put("claimPossible",false).put("retryBlocked",true)
@@ -429,13 +434,9 @@ final class CheckinCenter implements AutoCloseable {
                 .put("fingerprint",result.optString("fingerprint",fp));
         for(String field:new String[]{"outcome","verified","reused","actionAt","actionAutomatic","at"})if(result.has(field))r.put(field,result.opt(field));
         String note;
-        if(("workbuddy".equals(provider)||"workbuddy-ai".equals(provider)) && confirmed(result)
-                && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
+        if(confirmed(result) && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
             String amount=java.math.BigDecimal.valueOf(result.optDouble("credit",0)).stripTrailingZeros().toPlainString();
             note=("claimed".equals(result.optString("outcome"))?"本次领取 ":"今日已签到，已确认今日奖励 ")+amount+" 积分。";
-        } else if(confirmed(result) && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
-            String amount=java.math.BigDecimal.valueOf(result.optDouble("credit",0)).stripTrailingZeros().toPlainString();
-            note="本次领取 "+amount+" 积分。";
         } else if(confirmed(result))note=result.optBoolean("reused")?"本次无需重复领取，沿用此前已确认结果。":"claimed".equals(result.optString("outcome"))?("raccoon".equals(provider)?"本次核验发现新增奖励账单，以官方记录为准。":"本次官方已确认新增领取。"):"本次已确认今日状态；未确认新增奖励数额。";
         else if("available".equals(result.optString("outcome")))note="本次仅确认每日额度信息，不计作新签到奖励。";
         else note=result.optBoolean("reused")?"本次未重复领取，仍需核对官方状态。":"本次尚未取得成功确认，请查看账号反馈。";

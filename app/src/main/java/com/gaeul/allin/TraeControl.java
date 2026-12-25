@@ -85,6 +85,7 @@ public final class TraeControl implements AutoCloseable {
                 JSONObject cloned=copy(host.config()); JSONObject target=provider(cloned);
                 JSONObject clean=copy(next);clean.remove("_traeEpoch");
                 if(a.has("label"))clean.put("label",a.opt("label"));else clean.remove("label");
+                if(a.has("priority"))clean.put("priority",a.opt("priority"));else clean.remove("priority");
                 target.getJSONArray("accounts").put(i,clean); rebuild(target); live();
                 if(!host.save(cloned)) throw new IOException("account save failed");
                 next.put("_traeEpoch",host.accountEpoch(id));

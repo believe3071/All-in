@@ -362,14 +362,24 @@ final class QoderCheckin {
         int http = body.optInt("httpStatus", 0);
         JSONObject data = body.optJSONObject("data");
         if (data == null) data = body;
-        if (http == 409) {
+        Verdict verdict = claimVerdict(body);
+        if ("already".equals(verdict.kind)) {
             return state("done", "旧版签到：今日已签到").put("verified", true).put("claimPossible", false);
         }
         if ("ALREADY_CLAIMED".equalsIgnoreCase(data.optString("result", ""))) {
             return state("done", "旧版签到：今日已签到").put("verified", true).put("claimPossible", false);
         }
-        if (http != 200 || Boolean.FALSE.equals(data.opt("success"))) {
-            throw new IOException("旧版签到领取失败（HTTP " + http + "）");
+        // 旧接口无错误码的空体 409 按既有契约表示「今日已签到」；带明确 failureCode/errorCode 的冲突不冒充已签到。
+        String failureCode = firstText(data.optString("failureCode", ""), body.optString("failureCode", ""),
+                data.optString("errorCode", ""), body.optString("errorCode", "")).toUpperCase(Locale.ROOT);
+        if (http == 409 && failureCode.isEmpty()) {
+            return state("done", "旧版签到：今日已签到").put("verified", true).put("claimPossible", false);
+        }
+        // 空 200（{} / 非 JSON）不代表领取成功；必须显式 success:true 或官方 CLAIMED 状态。
+        boolean explicitOk = Boolean.TRUE.equals(data.opt("success")) || "claimed".equals(verdict.kind);
+        if (http != 200 || !explicitOk || Boolean.FALSE.equals(data.opt("success"))) {
+            String detail = verdict.message.isEmpty() ? "" : ("：" + verdict.message);
+            throw new IOException("旧版签到领取失败（HTTP " + http + detail + "）");
         }
         double reward = number(data.opt("rewardCredits"));
         JSONObject answer = state("claimed", reward > 0 ? "旧版签到成功 +" + (long) reward + " 积分" : "旧版签到已受理，积分到账待回读确认")
