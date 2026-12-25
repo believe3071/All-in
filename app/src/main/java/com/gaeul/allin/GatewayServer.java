@@ -9747,7 +9747,21 @@ public class GatewayServer extends NanoHTTPD {
                 if (providerFilter.length() > 64) providerFilter = providerFilter.substring(0, 64);
                 JSONObject out = new JSONObject();
                 UsageLedger.QueryRows sessionResult = UsageLedger.recentRequestsWithStatus(limit, failedOnly, providerFilter);
-                out.put("sessions", sessionResult.rows);
+                JSONArray mergedSessions = new JSONArray();
+                long nowMsSessions = System.currentTimeMillis();
+                if (!failedOnly && (providerFilter.isEmpty() || "trae-cn".equals(providerFilter))) {
+                    java.util.List<JSONObject> liveList = new java.util.ArrayList<>();
+                    for (java.util.Map.Entry<String, JSONObject> en : liveTraeQueueMap().entrySet()) {
+                        JSONObject q = en.getValue();
+                        long qStart = q.optLong("queueStartAt", nowMsSessions);
+                        if (nowMsSessions - qStart > 15 * 60_000L) { liveTraeQueueMap().remove(en.getKey()); continue; }
+                        liveList.add(new JSONObject(q.toString()).put("durationMs", nowMsSessions - qStart).put("queueWaitMs", nowMsSessions - qStart));
+                    }
+                    liveList.sort((a, b) -> Long.compare(b.optLong("timestamp", 0), a.optLong("timestamp", 0)));
+                    for (JSONObject q : liveList) { if (mergedSessions.length() < limit) mergedSessions.put(q); }
+                }
+                for (int i = 0; i < sessionResult.rows.length() && mergedSessions.length() < limit; i++) mergedSessions.put(sessionResult.rows.opt(i));
+                out.put("sessions", mergedSessions);
                 if (sessionResult.patchBucketOverflow) {
                     out.put("storageComplete", false);
                     out.put("patchBucketOverflow", true);
@@ -24496,6 +24510,12 @@ public class GatewayServer extends NanoHTTPD {
         return sealed.bodyBase64.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
 
+    private java.util.Map<String, JSONObject> liveTraeQueueMap;
+    private synchronized java.util.Map<String, JSONObject> liveTraeQueueMap() {
+        if (liveTraeQueueMap == null) liveTraeQueueMap = new java.util.concurrent.ConcurrentHashMap<>();
+        return liveTraeQueueMap;
+    }
+
     private Attempt forwardTraeV5Once(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                       PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
                                       String agentType,boolean ownsContext,long firstByteBudgetMs,TraeResponseFormat format) {
@@ -24509,12 +24529,19 @@ public class GatewayServer extends NanoHTTPD {
             String displayName=meta==null?"":meta.optString("modelName","");
             boolean maxMode=meta!=null && meta.optBoolean("maxMode",false);
             String modelKey=maxMode && !meta.optString("base","").isEmpty()?meta.optString("base"):target.upstreamModel;
+            String imgOrigin=traeTestOrigin==null?TraeAuth.MODEL_HOST:traeTestOrigin;
             TraeV5.Prepared prepared;
             try {
-                prepared=TraeV5.prepare(payload,account,modelKey,displayName,agentType,maxMode);
+                java.util.List<String> curImgs=TraeV5.currentTurnImageUrls(payload);
+                java.util.List<String> imageIds=new java.util.ArrayList<>();
+                for(String u:curImgs) imageIds.add(TraeV5.uploadImageForAccount(account,u,imgOrigin,
+                        u2->(req==null?NetworkPolicy.capture():req.network).openHttp(u2)));
+                prepared=TraeV5.prepare(payload,account,modelKey,displayName,agentType,maxMode,imageIds);
             } catch(Exception badInput) {
-                out.ok=false; out.status=400; out.localRejection=true; out.protocolFailure=false;
-                out.body=badInput.getMessage()==null?"Trae v5 请求内容不受支持":badInput.getMessage();
+                String bm=badInput.getMessage()==null?"Trae v5 请求内容不受支持":badInput.getMessage();
+                boolean imgFail=bm.startsWith("图片上传失败");
+                out.ok=false; out.status=imgFail?502:400; out.localRejection=!imgFail; out.protocolFailure=false;
+                out.body=bm;
                 out.response=traeErrorResponse(out,new JSONArray());
                 return out;
             }
@@ -24587,9 +24614,36 @@ public class GatewayServer extends NanoHTTPD {
                 } catch(IOException ioe){ throw ioe; }
                 catch(Exception e){ throw new IOException(e); }
             };
-            TraeUsage usage=new TraeUsage(U_ROW.get());
+            final UsageLedger.Row qRow=U_ROW.get();
+            TraeUsage usage=new TraeUsage(qRow);
             boolean noTools=TraeV5.toolChoiceNone(payload);
-            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools,noTools,TraeV5.buildFollowUpBody(prepared.body)),
+            final String[] qKeyBox=new String[1];
+            final long[] qRunStart=new long[1];
+            final long qTs=qRow!=null && qRow.t>0?qRow.t:System.currentTimeMillis();
+            java.util.function.BiConsumer<Integer,Boolean> qListener=(pos,active)->{
+                long nowMs=System.currentTimeMillis();
+                if(active) {
+                    if(qRunStart[0]==0) qRunStart[0]=nowMs;
+                    if(liveTraeQueueMap().size()<64) {
+                        String key=(qRow!=null && qRow.requestId!=null?qRow.requestId:"q")+":"+target.upstreamModel;
+                        qKeyBox[0]=key;
+                        liveTraeQueueMap().put(key,new JSONObject()
+                            .put("timestamp",qTs).put("model",target.upstreamModel).put("provider","trae-cn").put("channel","v5")
+                            .put("accountId",target.account==null?"":target.account.optString("id"))
+                            .put("statusCode",200).put("queueActive",true).put("queuePosition",pos==null?-1:pos)
+                            .put("queueStartAt",qRunStart[0]).put("queueWaitMs",nowMs-qRunStart[0]).put("durationMs",nowMs-qRunStart[0])
+                            .put("usageSource","unknown"));
+                    }
+                    if(qRow!=null && pos!=null && pos>0) qRow.traeQueuePos=pos;
+                    if(qRow!=null) recordRowSseEvent(qRow,"request_wait_in_queue");
+                } else {
+                    if(qKeyBox[0]!=null) liveTraeQueueMap().remove(qKeyBox[0]);
+                    if(qRow!=null && qRunStart[0]>0) { qRow.traeQueueMs+=Math.max(0L,nowMs-qRunStart[0]); qRunStart[0]=0; }
+                }
+            };
+            TraeV5.EventStream evStream=new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools,noTools,TraeV5.buildFollowUpBody(prepared.body));
+            evStream.onQueueListener(qListener);
+            ts=new TraeStream(evStream,
                     noTools?null:payload.optJSONArray("tools"),requested,req,usage,outputLimit,format==null?null:format.output(mask,configJson.optJSONObject("middleware")));
             ts.firstByteBudget(firstByteBudgetMs);
             try { ts.prime(); }

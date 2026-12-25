@@ -204,6 +204,10 @@ public final class ForkMainBugfixRegressionTest {
         final List<String> bodies = new ArrayList<>();
         volatile String mode = "ok";
         volatile int failFirst;
+        volatile int uploadUrlCalls, putBytes, commitCalls;
+        final java.util.concurrent.CountDownLatch queueGate = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch queueSent = new java.util.concurrent.CountDownLatch(1);
+        volatile boolean holdQueueMode;
         volatile Throwable failure;
 
         V5Upstream() throws Exception {
@@ -279,8 +283,43 @@ public final class ForkMainBugfixRegressionTest {
                     case "rate4011": out = "event: error\ndata: {\"code\":4011,\"message\":\"rate limit\"}\n\n"; break;
                     default: out = "event: output_text_delta\ndata: {\"delta\":\"你好\"}\n\n" + rc;
                 }
+                if (path.equals("/api/ide/v1/get_resource_upload_url")) {
+                    uploadUrlCalls++;
+                    String respBody = "{\"data\":{\"store_infos\":[{\"store_uri\":\"tos/obj-" + uploadUrlCalls + ".png\",\"auth\":\"up-auth\"}],\"session_key\":\"sk-1\",\"upload_hosts\":[\"http://127.0.0.1:" + server.getLocalPort() + "\"]}}";
+                    byte[] rb = bytes(respBody);
+                    c.getOutputStream().write(bytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + rb.length + "\r\nConnection: close\r\n\r\n"));
+                    c.getOutputStream().write(rb); c.getOutputStream().flush();
+                    return;
+                }
+                if (path.startsWith("/tos/")) {
+                    putBytes += len;
+                    byte[] rb = bytes("{}");
+                    c.getOutputStream().write(bytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"));
+                    c.getOutputStream().write(rb); c.getOutputStream().flush();
+                    return;
+                }
+                if (path.equals("/api/ide/v1/commit_resource_upload_result")) {
+                    commitCalls++;
+                    byte[] rb = bytes("{\"data\":{\"override_resource_id\":\"img-override-123\"}}");
+                    c.getOutputStream().write(bytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + rb.length + "\r\nConnection: close\r\n\r\n"));
+                    c.getOutputStream().write(rb); c.getOutputStream().flush();
+                    return;
+                }
                 if (path.contains("/api/ide/")) {
                     status = 200; ct = "application/json"; out = "{\"function_configs\":[]}";
+                }
+                if ("hold-queue".equals(m)) {
+                    String qPart = "event: queue_begin\ndata: {}\n\n"
+                            + "event: request_wait_in_queue\ndata: {\"position\":88,\"message\":\"Too many current requests\"}\n\n";
+                    OutputStream qos = c.getOutputStream();
+                    qos.write(bytes("HTTP/1.1 200 Fixture\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"));
+                    qos.write(bytes(qPart));
+                    qos.flush();
+                    queueSent.countDown();
+                    try { queueGate.await(6, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                    qos.write(bytes("event: output_text_delta\ndata: {\"delta\":\"排队后的回答\"}\n\n" + rc));
+                    qos.flush();
+                    return;
                 }
                 byte[] outBytes = bytes(out);
                 OutputStream os = c.getOutputStream();
@@ -355,6 +394,24 @@ public final class ForkMainBugfixRegressionTest {
         r.body = out.toString("UTF-8");
         c.disconnect();
         return r;
+    }
+
+    private static JSONObject getJson(V5Gateway g, String path) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + g.getListeningPort() + path).openConnection();
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(5000);
+        c.setRequestMethod("GET");
+        c.setRequestProperty("Authorization", "Bearer " + GatewayManagementCredential.get());
+        int status = c.getResponseCode();
+        InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (in != null) try (InputStream i = in) {
+            byte[] b = new byte[4096]; int n;
+            while ((n = i.read(b)) != -1) out.write(b, 0, n);
+        }
+        c.disconnect();
+        if (status != 200) throw new AssertionError("GET " + path + " status " + status + ": " + out.toString("UTF-8"));
+        return new JSONObject(out.toString("UTF-8"));
     }
 
     private static JSONObject simpleChat(boolean stream) {
@@ -451,12 +508,24 @@ public final class ForkMainBugfixRegressionTest {
                 check(!sentText.contains("<tool_call") && sentText.contains("&lt;tool_call"), "single-turn marker escaped: " + sentText.substring(0, 80));
                 check(sentText.length() > 9000 && sentText.contains("abcdefghijklmno"), "long single message not truncated to 8000: len=" + sentText.length());
 
-                // Pure image input rejected locally with 400 (never silently turned into Hello).
-                before = up.count.get();
+                // Pure image input now uploads via official 3-step flow and attaches image_id part in v5 body.
+                up.mode = "ok";
                 JSONObject image = simpleChat(false).put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content",
-                        new JSONArray().put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/png;base64,YWJj"))))));
+                        new JSONArray().put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))))));
                 r = chatFresh(gw, image);
-                check(r.status == 400 && (up.count.get() - before) == 0, "pure image rejected locally without Hello fallback: " + r.status);
+                check(r.status == 200 && up.putBytes > 0, "image uploaded bytes and v5 request accepted: " + r.status + " " + r.body);
+                JSONObject imgWire = new JSONObject(up.bodies.get(up.bodies.size() - 1));
+                JSONArray imgParts = imgWire.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages");
+                boolean sawImgIdPart = false;
+                for (int i = 0; i < imgParts.length(); i++) {
+                    JSONObject pt = imgParts.getJSONObject(i);
+                    if ("image".equals(pt.optString("type")) && "img-override-123".equals(pt.optString("image_id"))) sawImgIdPart = true;
+                }
+                check(sawImgIdPart, "v5 message includes uploaded image_id part: " + imgParts);
+                check(!imgWire.toString().contains("base64,"), "raw base64 URL not sent in v5 generate body");
+                int upCallsAfterFirst = up.uploadUrlCalls;
+                r = chatFresh(gw, image);
+                check(r.status == 200 && up.uploadUrlCalls == upCallsAfterFirst, "identical image reuses cached image_id without re-upload");
 
                 // Invalid max_tokens and invalid response_format rejected locally before any upstream request.
                 before = up.count.get();
@@ -504,6 +573,65 @@ public final class ForkMainBugfixRegressionTest {
                 check(rates != null && !rates.isEmpty(), "rate history recorded");
                 Object hist = rates.get("account-v5-test");
                 check(hist != null && (long) getField(hist, "previousAsk") > 0, "forwardTrae records asked() timestamp");
+
+                // Queue events forwarded to agent (heartbeat) and reported to live session card.
+                List<String> qEvents = new ArrayList<>();
+                String qSse = "event: queue_begin\ndata: {}\n\n"
+                        + "event: request_wait_in_queue\ndata: {\"position\":42}\n\n"
+                        + "event: request_wait_in_queue\ndata: {\"position\":41}\n\n"
+                        + "event: output_text_delta\ndata: {\"delta\":\"排队后结果\"}\n\n" + "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n";
+                TraeV5.EventStream qes = new TraeV5.EventStream(new java.io.ByteArrayInputStream(bytes(qSse)), null);
+                qes.onQueueListener((pos, active) -> qEvents.add(pos + ":" + active));
+                String qAgg = new TraeStream(qes, null, "m", null, null).aggregate().toString();
+                check(qEvents.equals(java.util.Arrays.asList("-1:true", "42:true", "41:true", "0:false")),
+                        "queue listener sequence tracks pos updates then ends once on first token: " + qEvents);
+                check(qAgg.contains("排队后结果") && qAgg.contains("第 42 位"),
+                        "agent stream receives queue position heartbeat text and final answer: " + qAgg);
+
+                // Live queued card appears in /api/sessions while upstream holds the queue, then clears.
+                Field ruF = GatewayServer.class.getDeclaredField("traeRateUntil"); ruF.setAccessible(true);
+                Object ruM = ruF.get(gw.inner); if (ruM instanceof Map) ((Map<?, ?>) ruM).clear();
+                up.mode = "hold-queue"; before = up.count.get();
+                final Reply[] heldReply = new Reply[1];
+                Thread heldCaller = new Thread(() -> {
+                    try { heldReply[0] = chat(gw, simpleChat(false)); } catch (Exception ignored) { }
+                });
+                heldCaller.start();
+                check(up.queueSent.await(4, java.util.concurrent.TimeUnit.SECONDS), "upstream emitted queued headers/events");
+                JSONObject liveRow = null;
+                long pollUntil = System.currentTimeMillis() + 4000;
+                while (System.currentTimeMillis() < pollUntil && liveRow == null) {
+                    JSONObject snap = getJson(gw, "/api/sessions?limit=10");
+                    JSONArray sessions = snap.getJSONArray("sessions");
+                    for (int i = 0; i < sessions.length(); i++) {
+                        JSONObject rowJ = sessions.getJSONObject(i);
+                        if (rowJ.optBoolean("queueActive", false)) { liveRow = rowJ; break; }
+                    }
+                    if (liveRow == null) Thread.sleep(100);
+                }
+                check(liveRow != null && liveRow.optInt("queuePosition") == 88 && liveRow.optInt("statusCode") == 200
+                                && "trae-cn".equals(liveRow.optString("provider")) && "v5".equals(liveRow.optString("channel")),
+                        "live queued session card exposes queuePosition/channel: " + (liveRow == null ? "null" : liveRow.toString()));
+                Thread.sleep(150); // ensure measurable queue duration is recorded on settled row
+                up.queueGate.countDown();
+                heldCaller.join(10000);
+                check(heldReply[0] != null && heldReply[0].status == 200 && heldReply[0].body.contains("排队后的回答"),
+                        "queued request completes with real answer: " + (heldReply[0] == null ? "null" : heldReply[0].status + " " + heldReply[0].body));
+                boolean stillLive = false;
+                JSONObject settledRow = null;
+                JSONObject afterSnap = getJson(gw, "/api/sessions?limit=10");
+                for (int i = 0; i < afterSnap.getJSONArray("sessions").length(); i++) {
+                    JSONObject rj = afterSnap.getJSONArray("sessions").getJSONObject(i);
+                    if (rj.optBoolean("queueActive", false)) stillLive = true;
+                    if (rj.optInt("traeQueuePos", 0) == 88) settledRow = rj;
+                }
+                check(!stillLive, "live queue card removed from sessions after completion");
+                check(settledRow != null && settledRow.optLong("traeQueueMs", 0) > 0,
+                        "settled session keeps queue duration and last position for card chip");
+                String dashSrc = new String(Files.readAllBytes(Files.exists(Path.of("src/main/assets/dashboard.html"))?Path.of("src/main/assets/dashboard.html"):Path.of("app/src/main/assets/dashboard.html")), StandardCharsets.UTF_8);
+                check(dashSrc.contains("排队中") && dashSrc.contains("上游模型正在排队：当前") && dashSrc.contains("曾排队"),
+                        "dashboard card template renders live and settled queue states");
+                up.mode = "ok";
 
                 // 4011 TraeRateHistory ladder resets after >=30m idle once asked() is used.
                 GatewayServer.TraeRateHistory rh = new GatewayServer.TraeRateHistory();

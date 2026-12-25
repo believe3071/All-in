@@ -232,6 +232,201 @@ public final class TraeV5 {
         return false;
     }
 
+    /** Only images attached to the latest user turn are uploaded; history images stay text-only. */
+    static java.util.List<String> currentTurnImageUrls(JSONObject payload) {
+        java.util.List<String> out = new ArrayList<>();
+        JSONArray msgs = payload == null ? null : payload.optJSONArray("messages");
+        if (msgs == null || msgs.length() == 0) return out;
+        int lastNonSys = -1;
+        for (int i = msgs.length() - 1; i >= 0; i--) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null) continue;
+            String r = m.optString("role", "").trim().toLowerCase(Locale.ROOT);
+            if ("system".equals(r) || "developer".equals(r)) continue;
+            lastNonSys = i; break;
+        }
+        if (lastNonSys < 0) return out;
+        JSONObject last = msgs.optJSONObject(lastNonSys);
+        if (!"user".equals(last.optString("role", "").trim().toLowerCase(Locale.ROOT))) return out;
+        Object content = last.opt("content");
+        if (!(content instanceof JSONArray)) return out;
+        JSONArray arr = (JSONArray) content;
+        for (int i = 0; i < arr.length() && out.size() < 8; i++) {
+            JSONObject part = arr.optJSONObject(i);
+            if (part == null) continue;
+            String t = part.optString("type", "").toLowerCase(Locale.ROOT);
+            if (!("image_url".equals(t) || "input_image".equals(t) || "image".equals(t))) continue;
+            String u = "";
+            Object im = part.opt("image_url");
+            if (im instanceof JSONObject) u = ((JSONObject) im).optString("url", "");
+            else if (im instanceof String) u = (String) im;
+            if (u.isEmpty()) u = part.optString("url", "");
+            u = u.trim();
+            if (!u.isEmpty()) out.add(u);
+        }
+        return out;
+    }
+
+    private static final java.util.Map<String, String> IMAGE_ID_CACHE = Collections.synchronizedMap(
+            new LinkedHashMap<String, String>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) { return size() > 256; }
+            });
+
+    private static final class UploadedPart { final String mime, ext; final byte[] data;
+        UploadedPart(String m, String e, byte[] d) { mime = m; ext = e; data = d; } }
+
+    interface HttpOpener { java.net.HttpURLConnection open(String url) throws Exception; }
+
+    private static UploadedPart decodeImageInput(String u, TraeV5.HttpOpener opener) throws Exception {
+        String mime = "", b64 = "";
+        byte[] raw = null;
+        if (u.startsWith("data:")) {
+            int comma = u.indexOf(',');
+            if (comma < 0) throw new IOException("invalid data URL");
+            String meta = u.substring(5, comma).toLowerCase(Locale.ROOT);
+            int semi = meta.indexOf(';');
+            mime = (semi >= 0 ? meta.substring(0, semi) : meta).trim();
+            if (comma < 12 || !u.substring(comma - 7, comma).equalsIgnoreCase(";base64")) throw new IOException("image data URL must be base64");
+            raw = MediaBase64.decodeStandard(u.substring(comma + 1).replaceAll("\\s+", ""));
+        } else if (u.startsWith("https://") || u.startsWith("http://")) {
+            java.net.HttpURLConnection c = opener.open(u);
+            try {
+                c.setConnectTimeout(10000); c.setReadTimeout(15000);
+                int st = c.getResponseCode();
+                if (st < 200 || st >= 300) throw new IOException("HTTP " + st);
+                mime = c.getContentType();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                try (InputStream in = c.getInputStream()) {
+                    byte[] b = new byte[8192]; int n;
+                    while ((n = in.read(b)) != -1) { bos.write(b, 0, n); if (bos.size() > 16 * 1024 * 1024) throw new IOException("image too large"); }
+                }
+                raw = bos.toByteArray();
+            } finally { try { c.disconnect(); } catch (Exception ignored) {} }
+        } else throw new IOException("unsupported image URL");
+        if (raw == null || raw.length == 0 || raw.length > 16 * 1024 * 1024) throw new IOException("image bytes empty or too large");
+        if (mime == null || mime.isEmpty()) mime = "image/png";
+        mime = mime.toLowerCase(Locale.ROOT).trim();
+        if ("image/jpg".equals(mime)) mime = "image/jpeg";
+        String ext = mime.equals("image/png") ? "png" : mime.equals("image/jpeg") ? "jpg" : mime.equals("image/webp") ? "webp" : mime.equals("image/gif") ? "gif" : "";
+        if (ext.isEmpty()) throw new IOException("unsupported image MIME " + mime);
+        return new UploadedPart(mime, ext, raw);
+    }
+
+    private static String firstOverrideId(String body) {
+        if (body == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"override_resource_id\"\\s*:\\s*\"([^\"]+)\"").matcher(body);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static JSONObject postUploadJson(String origin, String path, JSONObject payload, Map<String, String> baseHeaders,
+                                            TraeV5.HttpOpener opener) throws Exception {
+        java.net.HttpURLConnection c = opener.open(origin + path);
+        try {
+            c.setRequestMethod("POST"); c.setDoOutput(true); c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(10000); c.setReadTimeout(20000);
+            for (Map.Entry<String, String> e : baseHeaders.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+            c.setRequestProperty("Accept", "application/json"); c.setRequestProperty("Content-Type", "application/json");
+            byte[] b = payload.toString().getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(b.length);
+            try (java.io.OutputStream os = c.getOutputStream()) { os.write(b); }
+            int st = c.getResponseCode();
+            String txt = readSmall(c, st >= 200 && st < 300);
+            if (st < 200 || st >= 300) throw new IOException("HTTP " + st + " " + txt.substring(0, Math.min(120, txt.length())));
+            JSONObject j = new JSONObject(txt.isEmpty() ? "{}" : txt);
+            return j;
+        } finally { try { c.disconnect(); } catch (Exception ignored) {} }
+    }
+
+    private static String readSmall(java.net.HttpURLConnection c, boolean ok) throws IOException {
+        try (InputStream in = ok ? c.getInputStream() : c.getErrorStream()) {
+            if (in == null) return "";
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[4096]; int n;
+            while ((n = in.read(b)) != -1) { bos.write(b, 0, n); if (bos.size() > 65536) break; }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (IOException e) { return ""; }
+    }
+
+    /** Official 3-step IDE image upload: upload URL -> PUT raw bytes (CRC32) -> commit; returns image_id for this account. */
+    static String uploadImageForAccount(JSONObject account, String urlOrData, String originBase,
+                                        TraeV5.HttpOpener opener) throws Exception {
+        try {
+            UploadedPart p = decodeImageInput(urlOrData, opener);
+            StringBuilder hk = new StringBuilder();
+            for (byte x : java.security.MessageDigest.getInstance("SHA-256").digest(p.data)) hk.append(String.format(Locale.ROOT, "%02x", x & 255));
+            String key = account.optString("uid", "") + ":" + hk;
+            String cached = IMAGE_ID_CACHE.get(key);
+            if (cached != null) return cached;
+            Map<String, String> h = headers(account);
+            JSONObject first = postUploadJson(originBase, "/api/ide/v1/get_resource_upload_url",
+                    new JSONObject().put("targets", new JSONArray().put(UUID.randomUUID() + "." + p.ext)).put("biz_type", "image"), h, opener);
+            JSONObject info = first.optJSONObject("data") != null ? first.optJSONObject("data") : first;
+            JSONArray stores = info.optJSONArray("store_infos");
+            JSONObject store = stores != null && stores.length() > 0 ? stores.optJSONObject(0) : null;
+            if (store == null) store = new JSONObject();
+            String suri = firstNonEmpty(store.optString("store_uri", ""), store.optString("storeUri", ""));
+            String auth = firstNonEmpty(store.optString("auth", ""), store.optString("Authorization", ""));
+            String sk = firstNonEmpty(info.optString("session_key", ""), first.optString("session_key", ""), info.optString("sessionKey", ""));
+            if (suri.isEmpty()) throw new IOException("no store_uri");
+            String host = "";
+            Object hostsObj = info.opt("upload_hosts") != null ? info.opt("upload_hosts") : info.opt("uploadHosts");
+            if (hostsObj instanceof JSONArray && ((JSONArray) hostsObj).length() > 0) host = stringOfHost(((JSONArray) hostsObj).opt(0));
+            else host = stringOfHost(hostsObj);
+            String putUrl = suri.startsWith("http://") || suri.startsWith("https://") ? suri
+                    : (host.contains("://") ? host : "https://" + host).replaceAll("/$", "") + "/" + suri.replaceAll("^/", "");
+            long crc = 0;
+            java.util.zip.CRC32 crc32 = new java.util.zip.CRC32(); crc32.update(p.data); crc = crc32.getValue();
+            java.net.HttpURLConnection put = opener.open(putUrl);
+            try {
+                put.setRequestMethod("PUT"); put.setDoOutput(true); put.setInstanceFollowRedirects(false);
+                put.setConnectTimeout(10000); put.setReadTimeout(25000);
+                put.setRequestProperty("Authorization", auth); put.setRequestProperty("Content-CRC32", String.format(Locale.ROOT, "%08x", crc));
+                put.setRequestProperty("Content-Type", p.mime); put.setFixedLengthStreamingMode(p.data.length);
+                try (java.io.OutputStream os = put.getOutputStream()) { os.write(p.data); }
+                int pst = put.getResponseCode();
+                if (pst < 200 || pst >= 300) throw new IOException("PUT HTTP " + pst);
+            } finally { try { put.disconnect(); } catch (Exception ignored) {} }
+            String override = firstNonEmpty(store.optString("override_resource_id", ""), firstOverrideId(info.toString()), firstOverrideId(first.toString()));
+            try {
+                JSONObject commitBody = new JSONObject().put("oids", new JSONArray().put(suri)).put("success_oids", new JSONArray().put(suri))
+                        .put("session_key", sk).put("biz_type", "image");
+                String committedRaw = postUploadJsonText(originBase, commitBody, h, opener);
+                String fromCommit = firstOverrideId(committedRaw);
+                if (!fromCommit.isEmpty()) override = fromCommit;
+            } catch (Exception ignored) { }
+            String imageId = override.isEmpty() ? suri : override;
+            IMAGE_ID_CACHE.put(key, imageId);
+            return imageId;
+        } catch (Exception e) {
+            throw new IOException("图片上传失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+    }
+
+    private static String postUploadJsonText(String origin, JSONObject body, Map<String, String> h, TraeV5.HttpOpener opener) throws Exception {
+        java.net.HttpURLConnection c = opener.open(origin + "/api/ide/v1/commit_resource_upload_result");
+        try {
+            c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(8000); c.setReadTimeout(10000);
+            for (Map.Entry<String, String> e : h.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+            c.setRequestProperty("Accept", "application/json"); c.setRequestProperty("Content-Type", "application/json");
+            byte[] b = body.toString().getBytes(StandardCharsets.UTF_8); c.setFixedLengthStreamingMode(b.length);
+            try (java.io.OutputStream os = c.getOutputStream()) { os.write(b); }
+            return readSmall(c, c.getResponseCode() >= 200 && c.getResponseCode() < 300);
+        } finally { try { c.disconnect(); } catch (Exception ignored) {} }
+    }
+
+    private static String stringOfHost(Object o) {
+        if (o instanceof String) return ((String) o).trim();
+        if (o instanceof JSONObject) {
+            JSONObject j = (JSONObject) o;
+            return firstNonEmpty(j.optString("host", ""), j.optString("url", ""), j.optString("domain", ""));
+        }
+        return "";
+    }
+    private static String firstNonEmpty(String... vals) {
+        for (String v : vals) if (v != null && !v.trim().isEmpty()) return v.trim();
+        return "";
+    }
+
     /** Build a fresh one-shot follow-up run asking the model to answer directly after a reasoning-only turn. */
     static JSONObject buildFollowUpBody(JSONObject templateBody) {
         JSONObject body = new JSONObject(templateBody.toString());
@@ -295,6 +490,14 @@ public final class TraeV5 {
         InputStream open(JSONObject body) throws IOException;
     }
 
+    private static JSONArray userMessageParts(String userText, java.util.List<String> imageIds) {
+        JSONArray parts = new JSONArray().put(new JSONObject().put("type", "text").put("text_content", userText));
+        if (imageIds != null) for (String id : imageIds) {
+            if (id != null && !id.trim().isEmpty()) parts.put(new JSONObject().put("type", "image").put("image_id", id.trim()));
+        }
+        return parts;
+    }
+
     /** Build a stateless fresh v5 request (no context_id reuse) from an OpenAI chat payload. */
     static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName) throws Exception {
         return prepare(payload, account, modelKey, displayName, null);
@@ -309,6 +512,11 @@ public final class TraeV5 {
     /** Same, plus the -max variant: config_name is the catalog's base model and mode_type is 2. */
     static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName,
                             String agentTypeOverride, boolean maxMode) throws Exception {
+        return prepare(payload, account, modelKey, displayName, agentTypeOverride, maxMode, null);
+    }
+
+    static Prepared prepare(JSONObject payload, JSONObject account, String modelKey, String displayName,
+                            String agentTypeOverride, boolean maxMode, java.util.List<String> imageIds) throws Exception {
         JSONArray messages = payload.optJSONArray("messages");
         if (messages == null) messages = new JSONArray();
         StringBuilder sys = new StringBuilder();
@@ -316,8 +524,6 @@ public final class TraeV5 {
         for (int i = 0; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
             if (m == null) continue;
-            if (hasImagePart(m.opt("content")))
-                throw new IOException("Trae v5 当前通道暂不支持图片输入，已拒绝发送以避免丢失图片后按纯文本误答");
             String role = m.optString("role", "").trim().toLowerCase(Locale.ROOT);
             if ("system".equals(role) || "developer".equals(role)) {
                 String t = textOf(m.opt("content")).trim();
@@ -340,7 +546,7 @@ public final class TraeV5 {
         String userText;
         if (turns.size() == 1 && "user".equals(lastRole)) {
             userText = safeTranscriptText(textOf(turns.get(0).opt("content")).trim());
-            if (userText.isEmpty()) userText = "Hello";
+            if (userText.isEmpty()) userText = (imageIds != null && !imageIds.isEmpty()) ? "请描述这张图片的内容。" : "Hello";
         } else {
             userText = "## Conversation Transcript\n\n" + transcript(turns)
                     + ("user".equals(lastRole)
@@ -373,8 +579,7 @@ public final class TraeV5 {
                 .put("history_id_list", new JSONArray())
                 .put("turn", turn)
                 .put("input", new JSONObject().put("user_message",
-                        new JSONObject().put("messages", new JSONArray()
-                                .put(new JSONObject().put("type", "text").put("text_content", userText)))))
+                        new JSONObject().put("messages", userMessageParts(userText, imageIds))))
                 .put("run_context", runContext);
         return p;
     }
@@ -402,6 +607,8 @@ public final class TraeV5 {
         private boolean ended, sawDone, sawAnswerText, followUpAttempted;
         private final boolean toolChoiceNone;
         private final JSONObject followUpBody;
+        private java.util.function.BiConsumer<Integer, Boolean> queueListener;
+        private boolean queueActive;
 
         static final class Slot { String id = "", name = "", args = ""; }
 
@@ -444,6 +651,20 @@ public final class TraeV5 {
 
         private void emitEvent(String event, JSONObject data) {
             append(("event: " + event + "\ndata: " + data.toString() + "\n\n").getBytes(StandardCharsets.UTF_8));
+        }
+
+        EventStream onQueueListener(java.util.function.BiConsumer<Integer, Boolean> listener) {
+            this.queueListener = listener;
+            return this;
+        }
+
+        private void notifyQueue(int pos, boolean active) {
+            if (queueListener == null) return;
+            try { queueListener.accept(pos, active); } catch (RuntimeException ignored) { }
+        }
+
+        private void endQueueOnActivity() {
+            if (queueActive) { queueActive = false; notifyQueue(0, false); }
         }
 
         private void emitDelta(String text, boolean reasoning) {
@@ -685,8 +906,16 @@ public final class TraeV5 {
                 JSONObject d;
                 try { d = new JSONObject(data.toString()); } catch (Exception bad) { continue; }
 
-                if ("reasoning_delta".equals(ev)) { emitDelta(d.optString("delta", ""), true); continue; }
-                if ("output_text_delta".equals(ev)) { String t = d.optString("delta", ""); if (!t.isEmpty()) sawAnswerText = true; emitDelta(t, false); continue; }
+                if ("queue_begin".equals(ev) || "request_wait_in_queue".equals(ev)) {
+                    int pos = d.optInt("position", -1);
+                    if (pos >= 0) emitEvent("request_wait_in_queue", new JSONObject().put("position", pos));
+                    queueActive = true;
+                    notifyQueue(pos, true);
+                    continue;
+                }
+                if ("queue_end".equals(ev)) { endQueueOnActivity(); continue; }
+                if ("reasoning_delta".equals(ev)) { String t = d.optString("delta", ""); if (!t.isEmpty()) endQueueOnActivity(); emitDelta(t, true); continue; }
+                if ("output_text_delta".equals(ev)) { String t = d.optString("delta", ""); if (!t.isEmpty()) { endQueueOnActivity(); sawAnswerText = true; } emitDelta(t, false); continue; }
                 if ("context_config".equals(ev)) { String cid = d.optString("context_id", ""); if (!cid.isEmpty()) contextId = cid; continue; }
                 if ("history".equals(ev)) {
                     JSONObject h = d.optJSONObject("history");
@@ -695,6 +924,7 @@ public final class TraeV5 {
                     continue;
                 }
                 if ("tool_call_delta".equals(ev) && !toolChoiceNone) {
+                    endQueueOnActivity();
                     String tcid = d.optString("tool_call_id", "");
                     if (tcid.isEmpty()) tcid = d.optString("id", "");
                     Slot s = slot(tcid, d.opt("index"));
@@ -797,6 +1027,6 @@ public final class TraeV5 {
             System.arraycopy(buf, off, b, o, n); off += n; return n;
         }
 
-        @Override public void close() throws IOException { reader.close(); }
+        @Override public void close() throws IOException { endQueueOnActivity(); reader.close(); }
     }
 }
