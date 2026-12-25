@@ -74,6 +74,15 @@ jobs:
         with:
           name: ${{ matrix.os == 'ubuntu-latest' && 'all-in-debug-apk' || 'all-in-debug-apk-windows' }}
           path: app/build/outputs/apk/debug/*.apk
+      - name: Release APK (unsigned, self-test only)
+        if: matrix.os == 'ubuntu-latest'
+        shell: pwsh
+        run: ./gradlew assembleRelease -PunsignedRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          name: all-in-release-unsigned-apk
+          path: app/build/outputs/apk/release/*.apk
       # 正式签名包需要 secrets：MAGPIE_KEYSTORE(base64)、MAGPIE_KEYSTORE_PASS
       # 验证稳定后取消注释：
       # - name: Release APK
