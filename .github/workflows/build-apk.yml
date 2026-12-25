@@ -217,7 +217,13 @@ jobs:
           unset ALLIN_KEYSTORE_PASS ALLIN_KEY_PASS ALLIN_KEY_ALIAS
           rm -f "$work/release.keystore"
           "$BT/apksigner" verify --print-certs dist/AllIn-release.apk > "$work/certs"
-          grep -Fxi 'Signer #1 certificate SHA-256 digest: 34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443' "$work/certs"
+          expected=34618e7f2f748fb81c4a524f445233a35344c29e39f289f4f4e8e9e9e8442443
+          actual=$(awk '/certificate SHA-256 digest:/ {print tolower($NF)}' "$work/certs" | sort -u)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Unexpected signing certificate or signer set" >&2
+            exit 1
+          fi
+          echo "Verified signing certificate SHA-256: $expected"
           "$BT/aapt2" dump badging dist/AllIn-release.apk > "$work/badging"
           head -1 "$work/badging"
           grep -Fq "package: name='com.gaeul.allin' versionCode='$CODE' versionName='$NAME'" "$work/badging"
