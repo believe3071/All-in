@@ -129,7 +129,7 @@ final class CheckinCenter implements AutoCloseable {
         if("failed".equals(outcome)&&!raw.optBoolean("safeToRetry",false)&&raw.optBoolean("claimPossible",true))outcome="unknown";
         boolean denied=Boolean.FALSE.equals(raw.opt("ok"));if(denied&&Arrays.asList("claimed","done","refreshed").contains(outcome))outcome="unknown";
         JSONObject r=new JSONObject().put("outcome",outcome).put("message",label(outcome));
-        for(String field:new String[]{"verified","phase","claimPossible","reasonCode","exceptionType","httpStatus","businessCode","safeToRetry","evidenceType","pagesRead","billsRead","rowsRead","coverageComplete","refreshAcknowledged"})if(raw.has(field))r.put(field,raw.opt(field));
+        for(String field:new String[]{"verified","phase","claimPossible","reasonCode","exceptionType","httpStatus","businessCode","safeToRetry","retryBlocked","evidenceType","pagesRead","billsRead","rowsRead","coverageComplete","refreshAcknowledged"})if(raw.has(field))r.put(field,raw.opt(field));
         if(denied)r.put("verified",false);
         String message=raw.optString("message","");
         if(!message.isEmpty()) {
@@ -429,13 +429,9 @@ final class CheckinCenter implements AutoCloseable {
                 .put("fingerprint",result.optString("fingerprint",fp));
         for(String field:new String[]{"outcome","verified","reused","actionAt","actionAutomatic","at"})if(result.has(field))r.put(field,result.opt(field));
         String note;
-        if(("workbuddy".equals(provider)||"workbuddy-ai".equals(provider)) && confirmed(result)
-                && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
+        if(confirmed(result) && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
             String amount=java.math.BigDecimal.valueOf(result.optDouble("credit",0)).stripTrailingZeros().toPlainString();
             note=("claimed".equals(result.optString("outcome"))?"本次领取 ":"今日已签到，已确认今日奖励 ")+amount+" 积分。";
-        } else if(confirmed(result) && !result.optBoolean("reused") && result.opt("credit") instanceof Number) {
-            String amount=java.math.BigDecimal.valueOf(result.optDouble("credit",0)).stripTrailingZeros().toPlainString();
-            note="本次领取 "+amount+" 积分。";
         } else if(confirmed(result))note=result.optBoolean("reused")?"本次无需重复领取，沿用此前已确认结果。":"claimed".equals(result.optString("outcome"))?("raccoon".equals(provider)?"本次核验发现新增奖励账单，以官方记录为准。":"本次官方已确认新增领取。"):"本次已确认今日状态；未确认新增奖励数额。";
         else if("available".equals(result.optString("outcome")))note="本次仅确认每日额度信息，不计作新签到奖励。";
         else note=result.optBoolean("reused")?"本次未重复领取，仍需核对官方状态。":"本次尚未取得成功确认，请查看账号反馈。";

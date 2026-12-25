@@ -1,0 +1,506 @@
+package com.gaeul.allin;
+
+import com.gaeul.allin.json.JSONArray;
+import com.gaeul.allin.json.JSONObject;
+import fi.iki.elonen.NanoHTTPD;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** Regression tests for the fork main bugfix batch (Trae v5, WorkBuddy demote, priority CAS, Qoder/Doubao checkin). */
+public final class ForkMainBugfixRegressionTest {
+    private static int checks;
+    private static void check(boolean ok, String msg) {
+        checks++;
+        if (!ok) throw new AssertionError(msg);
+    }
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
+
+    private static Object getField(Object target, String name) throws Exception {
+        Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(target);
+    }
+
+    private static Object call(Object target, String name, Class<?>[] types, Object... args) throws Exception {
+        Method m = target.getClass().getDeclaredMethod(name, types);
+        m.setAccessible(true);
+        try {
+            return m.invoke(target, args);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            throw new RuntimeException(cause);
+        }
+    }
+
+    private static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }
+
+    // ================= 1. Priority CAS & TraeControl.replace =================
+
+    private static void priorityDoesNotInvalidateRefresh() throws Exception {
+        JSONObject account = new JSONObject().put("id", "a").put("enabled", true).put("token", "t1").put("generation", "g1");
+        JSONObject p = new JSONObject().put("id", "trae-cn").put("enabled", true).put("accounts", new JSONArray().put(account));
+        JSONObject cfg = new JSONObject().put("providers", new JSONArray().put(p));
+        AccountGenerations gens = new AccountGenerations();
+        gens.observe(cfg);
+        long rev = gens.revision("trae-cn", "id:a"), inc = gens.incarnation("trae-cn", "id:a");
+        account.put("priority", 7);
+        gens.observe(cfg);
+        check(gens.revision("trae-cn", "id:a") == rev && gens.incarnation("trae-cn", "id:a") == inc,
+                "priority change must not bump account generation/epoch");
+        account.put("token", "t2");
+        gens.observe(cfg);
+        check(gens.revision("trae-cn", "id:a") != rev, "token change still bumps generation");
+        check(AccountGenerations.sameExceptLabel(account, new JSONObject(account.toString()).put("priority", 3).put("label", "x")),
+                "sameExceptLabel ignores label and priority");
+
+        TraeControlOfflineTest.H h = new TraeControlOfflineTest.H();
+        TraeControl control = new TraeControl(h);
+        try {
+            Field f = TraeControl.class.getDeclaredField("store");
+            f.setAccessible(true);
+            TraeAccounts.Store store = (TraeAccounts.Store) f.get(control);
+            JSONObject expected = store.current("a");
+            JSONObject next = new JSONObject(expected.toString()).put("token", "rotated-token");
+            // User changes priority while refresh HTTP is in flight.
+            h.account().put("priority", 5);
+            store.replace("a", expected, next);
+            check("rotated-token".equals(h.account().optString("token")), "refresh persists after concurrent priority edit");
+            check(h.account().optInt("priority", -1) == 5, "refresh preserves live priority instead of stale copy");
+        } finally {
+            control.close();
+        }
+    }
+
+    // ================= 2. Doubao retryBlocked + done credit note + Raccoon UI =================
+
+    private static void doubaoRetryBlockedAndDoneNote() throws Exception {
+        JSONObject a = new JSONObject().put("id", "d1").put("cookie", "cookie-secret").put("enabled", true);
+        CheckinCenterRegressionTest.Host host = new CheckinCenterRegressionTest.Host(
+                new JSONObject().put("providers", new JSONArray().put(new JSONObject().put("id", "doubao-work").put("enabled", true).put("accounts", new JSONArray().put(a)))));
+        long[] clock = {1794564000000L};
+        AtomicInteger calls = new AtomicInteger();
+        CheckinCenter.Transport transport = new CheckinCenter.Transport() {
+            @Override public JSONObject checkin(String provider, JSONObject account) {
+                calls.incrementAndGet();
+                return new JSONObject().put("outcome", "failed").put("safeToRetry", true)
+                        .put("retryBlocked", true).put("reasonCode", "doubao_daily_checkin_failed")
+                        .put("message", "official_rejected 710010702");
+            }
+        };
+        try (CheckinCenter center = new CheckinCenter(host, transport, () -> clock[0])) {
+            center.runOne("doubao-work", "d1", true);
+            clock[0] += 31 * 60000L;
+            center.runOne("doubao-work", "d1", true);
+            check(calls.get() == 1, "doubao retryBlocked survives safeResult and blocks auto claim after 31m");
+        }
+        CheckinCenter dummy = new CheckinCenter(null, null);
+        try {
+            Method m = CheckinCenter.class.getDeclaredMethod("operationResult", String.class, String.class, String.class, JSONObject.class);
+            m.setAccessible(true);
+            JSONObject done = new JSONObject().put("verified", true).put("outcome", "done").put("credit", 20);
+            JSONObject receipt = (JSONObject) m.invoke(dummy, "doubao-work", "d1", "fp", done);
+            String note = receipt.optString("message");
+            check(note.contains("20") && !note.contains("本次领取") && note.contains("今日已签到"),
+                    "doubao done with credit is not worded as newly claimed: " + note);
+        } finally {
+            dummy.close();
+        }
+        String dashboard = new String(Files.readAllBytes(Path.of("app/src/main/assets/dashboard.html")), StandardCharsets.UTF_8);
+        check(dashboard.contains("raccoonClaimable=a.provider==='raccoon'&&a.claimPossible===true&&a.retryBlocked!==true"),
+                "raccoonClaimable respects retryBlocked");
+    }
+
+    // ================= 3. Qoder cross-day fence & legacy false success =================
+
+    // ================= 4. Gateway instance: WorkBuddy re-login demote & Trae 4008 clear =================
+
+    private static void demoteLifecycle() throws Exception {
+        JSONObject old = new JSONObject().put("id", "wb_1").put("uid", "wb-uid").put("type", "token")
+                .put("token", "old-token").put("access", "old-access").put("refresh", "old-refresh")
+                .put("domain", "copilot.tencent.com").put("enabled", true);
+        JSONObject wbProvider = new JSONObject().put("id", "workbuddy").put("enabled", true).put("protocol", "openai")
+                .put("baseUrl", "https://copilot.tencent.com/v2").put("models", new JSONArray().put("auto"))
+                .put("keys", new JSONArray()).put("accounts", new JSONArray().put(old));
+        JSONObject cfg = new JSONObject().put("server", new JSONObject().put("authKey", "fixture-auth"))
+                .put("network", new JSONObject().put("mode", "direct"))
+                .put("providers", new JSONArray().put(wbProvider));
+        GatewayServer inner = RoutingSetupOfflineTest.server(cfg);
+        Path dir = Files.createTempDirectory("wb-relogin-");
+        FileHack.setConfigFile(inner, dir.resolve("config.json").toFile());
+        Files.write(dir.resolve("config.json"), bytes(cfg.toString()));
+
+        call(inner, "demoteAccount", new Class<?>[]{String.class, String.class, long.class},
+                "workbuddy", "wb_1", System.currentTimeMillis() + 24 * 3600_000L);
+        Field demoteField = GatewayServer.class.getDeclaredField("accountDemoteUntil");
+        demoteField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Long> map = (Map<String, Long>) demoteField.get(inner);
+        check(map.containsKey("workbuddy:wb_1"), "precondition: 24h demote recorded for slot wb_1");
+
+        JSONObject incoming = new JSONObject().put("name", "relogin").put("uid", "wb-uid").put("type", "token")
+                .put("token", "new-token").put("access", "new-access").put("refresh", "new-refresh")
+                .put("domain", "copilot.tencent.com");
+        String savedId = (String) call(inner, "addWorkBuddyAccount", new Class<?>[]{String.class, JSONObject.class}, "workbuddy", incoming);
+        check("wb_1".equals(savedId), "re-login reuses existing account slot: " + savedId);
+        check(!map.containsKey("workbuddy:wb_1"), "re-login clears 24h demote on reused slot");
+
+        // Trae 4008 30-min demote cleared by confirmed positive credit balance refresh.
+        call(inner, "demoteAccount", new Class<?>[]{String.class, String.class, long.class},
+                "trae-cn", "trae-1", System.currentTimeMillis() + 30 * 60_000L);
+        check(map.containsKey("trae-cn:trae-1"), "precondition: Trae 4008 demote recorded");
+        long now = System.currentTimeMillis();
+        JSONObject pack = new JSONObject()
+                .put("entitlement_base_info", new JSONObject().put("quota", new JSONObject().put("credits_limit", 100)).put("end_time", (now + 86400000L) / 1000))
+                .put("usage", new JSONObject().put("credits_amount", 10));
+        JSONObject usage = new JSONObject().put("user_entitlement_pack_list", new JSONArray().put(pack));
+        call(inner, "traeCreditSummary", new Class<?>[]{String.class, JSONObject.class, long.class}, "trae-1", usage, now);
+        check(!map.containsKey("trae-cn:trae-1"), "positive balance refresh lifts Trae 4008 demote");
+
+        inner.retireForRestore();
+    }
+
+    private static final class FileHack {
+        static void setConfigFile(GatewayServer inner, java.io.File file) throws Exception {
+            setField(inner, "configFile", file);
+        }
+    }
+
+    // ================= 5. Real loopback HTTP Trae v5 tests =================
+
+    private static final class V5Upstream implements AutoCloseable {
+        final ServerSocket server;
+        final Thread thread;
+        final AtomicInteger count = new AtomicInteger();
+        final AtomicInteger modeCalls = new AtomicInteger();
+        final List<String> bodies = new ArrayList<>();
+        volatile String mode = "ok";
+        volatile Throwable failure;
+
+        V5Upstream() throws Exception {
+            server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            thread = new Thread(() -> {
+                while (!server.isClosed()) {
+                    try {
+                        final Socket s = server.accept();
+                        Thread t = new Thread(() -> handle(s));
+                        t.setDaemon(true);
+                        t.start();
+                    } catch (IOException e) {
+                        if (!server.isClosed()) failure = e;
+                    }
+                }
+            });
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private void handle(Socket s) {
+            try (Socket c = s) {
+                c.setSoTimeout(10000);
+                InputStream in = c.getInputStream();
+                ByteArrayOutputStream h = new ByteArrayOutputStream();
+                int state = 0, x;
+                while (state < 4 && (x = in.read()) != -1) {
+                    h.write(x);
+                    state = state == 0 && x == 13 ? 1 : state == 1 && x == 10 ? 2 : state == 2 && x == 13 ? 3 : state == 3 && x == 10 ? 4 : 0;
+                }
+                String header = h.toString("UTF-8");
+                String path = header.split(" ")[1];
+                int len = 0;
+                for (String line : header.split("\r\n")) {
+                    if (line.toLowerCase(Locale.ROOT).startsWith("content-length:")) len = Integer.parseInt(line.substring(15).trim());
+                }
+                byte[] data = new byte[len];
+                int pos = 0, n;
+                while (pos < len && (n = in.read(data, pos, len - pos)) != -1) pos += n;
+                String body = new String(data, StandardCharsets.UTF_8);
+                synchronized (bodies) { bodies.add(body); }
+                count.incrementAndGet();
+                String m = mode;
+                int mc = modeCalls.incrementAndGet();
+                int status = 200;
+                String ct = "text/event-stream";
+                String out;
+                String rc = "event: request_completion\ndata: {\"status\":\"completed\",\"finish_reason\":\"stop\"}\n\n";
+                switch (m) {
+                    case "ok": out = "event: output_text_delta\ndata: {\"delta\":\"你好\"}\n\n" + rc; break;
+                    case "ok-json": out = "event: output_text_delta\ndata: {\"delta\":\"{\\\"a\\\":1}\"}\n\n" + rc; break;
+                    case "not-json": out = "event: output_text_delta\ndata: {\"delta\":\"not json\"}\n\n" + rc; break;
+                    case "eof-silent": out = "event: context_config\ndata: {\"context_id\":\"c1\"}\n\n"; break;
+                    case "eof-partial": out = "event: output_text_delta\ndata: {\"delta\":\"partial\"}\n\n"; break;
+                    case "empty-completed": out = rc; break;
+                    case "reason-only":
+                        out = "event: reasoning_delta\ndata: {\"delta\":\"We need answer...\"}\n\n"
+                                + "event: request_completion\ndata: {\"status\":\"completed\"}\n\n";
+                        break;
+                    case "reason-only-then-ok":
+                        out = mc == 1
+                                ? "event: reasoning_delta\ndata: {\"delta\":\"We need answer...\"}\n\n" + "event: request_completion\ndata: {\"status\":\"completed\"}\n\n"
+                                : "event: output_text_delta\ndata: {\"delta\":\"补问后的最终答案\"}\n\n" + rc;
+                        break;
+                    case "failed-completion": out = "event: request_completion\ndata: {\"status\":\"failed\",\"message\":\"model boom\"}\n\n"; break;
+                    case "tool-despite-none":
+                        out = "event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"read\",\"arguments_delta\":\"{}\"}\n\n"
+                                + "event: output_text_delta\ndata: {\"delta\":\"纯文本回答\"}\n\n" + rc;
+                        break;
+                    case "http401": status = 401; ct = "application/json"; out = "{\"code\":1001,\"message\":\"bad token\"}"; break;
+                    case "rate4011": out = "event: error\ndata: {\"code\":4011,\"message\":\"rate limit\"}\n\n"; break;
+                    default: out = "event: output_text_delta\ndata: {\"delta\":\"你好\"}\n\n" + rc;
+                }
+                if (path.contains("/api/ide/")) {
+                    status = 200; ct = "application/json"; out = "{\"function_configs\":[]}";
+                }
+                byte[] outBytes = bytes(out);
+                OutputStream os = c.getOutputStream();
+                os.write(bytes("HTTP/1.1 " + status + " Fixture\r\nContent-Type: " + ct + "\r\nContent-Length: " + outBytes.length + "\r\nConnection: close\r\n\r\n"));
+                os.write(outBytes);
+                os.flush();
+            } catch (Throwable ignored) {
+                // Client disconnects on aborting failed streams are expected.
+            }
+        }
+
+        int delta(AtomicInteger before) { return count.get() - before.get(); }
+
+        public void close() throws Exception {
+            server.close();
+            thread.join(2000);
+            if (failure != null) throw new AssertionError("v5 upstream failure", failure);
+        }
+    }
+
+    private static final class V5Gateway extends NanoHTTPD implements AutoCloseable {
+        final GatewayServer inner;
+        V5Gateway(JSONObject config, Path dir, int upstreamPort) throws Exception {
+            super("127.0.0.1", 0);
+            inner = RoutingSetupOfflineTest.server(config);
+            setField(inner, "configFile", dir.resolve("config.json").toFile());
+            setField(inner, "groupTurns", new ConcurrentHashMap<String, Integer>());
+            Files.write(dir.resolve("config.json"), bytes(config.toString()));
+            inner.setTraeOriginForTests("http://127.0.0.1:" + upstreamPort);
+            start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
+        }
+        @Override public Response serve(IHTTPSession s) { return inner.serve(s); }
+        @Override protected boolean useGzipWhenAccepted(Response r) { return inner.useGzipWhenAccepted(r); }
+        public void close() { stop(); inner.retireForRestore(); }
+    }
+
+    private static final class Reply { int status; String body; }
+
+    private static Reply chatFresh(V5Gateway g, JSONObject payload) throws Exception {
+        Field f = GatewayServer.class.getDeclaredField("RESTS");
+        f.setAccessible(true);
+        ((Map<?, ?>) f.get(null)).clear();
+        for (Field df : GatewayServer.class.getDeclaredFields()) {
+            String dn = df.getName().toLowerCase(Locale.ROOT);
+            if (!java.lang.reflect.Modifier.isStatic(df.getModifiers()) && java.util.Map.class.isAssignableFrom(df.getType())
+                    && (dn.contains("cooldown") || dn.contains("refusal") || dn.contains("demote") || dn.contains("rest") || dn.contains("preflight"))) {
+                df.setAccessible(true);
+                Object v = df.get(g.inner);
+                if (v instanceof Map) ((Map<?, ?>) v).clear();
+            }
+        }
+        return chat(g, payload);
+    }
+
+    private static Reply chat(V5Gateway g, JSONObject payload) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + g.getListeningPort() + "/v1/chat/completions").openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(15000);
+        c.setRequestMethod("POST");
+        c.setRequestProperty("Authorization", "Bearer fixture-auth");
+        c.setRequestProperty("Content-Type", "application/json");
+        c.setDoOutput(true);
+        try (OutputStream os = c.getOutputStream()) { os.write(bytes(payload.toString())); }
+        Reply r = new Reply();
+        r.status = c.getResponseCode();
+        InputStream in = r.status >= 400 ? c.getErrorStream() : c.getInputStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (in != null) try (InputStream i = in) {
+            byte[] b = new byte[4096]; int n;
+            while ((n = i.read(b)) != -1) out.write(b, 0, n);
+        }
+        r.body = out.toString("UTF-8");
+        c.disconnect();
+        return r;
+    }
+
+    private static JSONObject simpleChat(boolean stream) {
+        return new JSONObject().put("model", "trae-cn/fixture").put("stream", stream)
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "hello")));
+    }
+
+    private static void traeV5EndToEnd() throws Exception {
+        try (V5Upstream up = new V5Upstream()) {
+            JSONObject meta = new JSONObject().put("function", "chat_v3").put("modelName", "fixture__dev").put("multimodal", true).put("maxOutput", 4096);
+            JSONObject modelMeta = new JSONObject().put("fixture", meta);
+            JSONObject account = TraeDevice.create().put("id", "account-v5-test").put("generation", "gen-v5")
+                    .put("token", "synthetic-v5-token").put("refresh", "synthetic-v5-refresh")
+                    .put("expires", System.currentTimeMillis() + 86400000L).put("uid", "v5-uid").put("name", "fixture").put("enabled", true)
+                    .put("models", new JSONArray().put("fixture")).put("modelMeta", modelMeta);
+            JSONObject trae = new JSONObject().put("id", "trae-cn").put("status", "ported").put("protocol", "trae").put("enabled", true)
+                    .put("baseUrl", "http://evil.invalid").put("keys", new JSONArray().put("synthetic-v5-token"))
+                    .put("models", new JSONArray().put("fixture")).put("modelMeta", modelMeta).put("accounts", new JSONArray().put(account));
+            JSONObject config = new JSONObject().put("server", new JSONObject().put("authKey", "fixture-auth"))
+                    .put("setup", new JSONObject().put("done", true)).put("privacy", new JSONObject().put("enabled", false))
+                    .put("routing", new JSONObject().put("groupsEnabled", false))
+                    .put("failover", new JSONObject().put("enabled", false))
+                    .put("providers", new JSONArray().put(trae));
+            Path dir = Files.createTempDirectory("trae-v5-test-");
+            try (V5Gateway gw = new V5Gateway(config, dir, up.server.getLocalPort())) {
+                // Normal v5 completion works.
+                up.mode = "ok"; int before = up.count.get();
+                Reply r = chatFresh(gw, simpleChat(false));
+                check(r.status == 200 && r.body.contains("你好") && (up.count.get() - before) == 1, "v5 normal reply once: " + r.status + " " + r.body);
+
+                // Post-send EOF / empty response / status:failed must NOT fake 200 and must NOT retry agent_type 3 times.
+                for (String mode : new String[]{"eof-silent", "eof-partial", "failed-completion"}) {
+                    up.mode = mode; before = up.count.get();
+                    r = chatFresh(gw, simpleChat(false));
+                    check(r.status != 200 && (up.count.get() - before) == 1, mode + " must fail once without fake 200/retry: status=" + r.status + " calls=" + (up.count.get() - before));
+                }
+                // Empty completion triggers ONE automatic follow-up; if still empty -> error, exactly 2 upstream calls.
+                up.mode = "empty-completed"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(false));
+                check(r.status != 200 && (up.count.get() - before) == 2, "empty completion does one bounded follow-up then fails: " + r.status + " calls=" + (up.count.get() - before));
+
+                // Plan A: reasoning-only -> automatic follow-up yields real answer (non-stream).
+                up.mode = "reason-only-then-ok"; up.modeCalls.set(0); before = up.count.get();
+                r = chatFresh(gw, simpleChat(false));
+                check(r.status == 200 && r.body.contains("补问后的最终答案") && (up.count.get() - before) == 2,
+                        "reason-only non-stream auto follow-up produces answer once: " + r.status + " " + r.body);
+                String fText = new JSONObject(up.bodies.get(up.bodies.size() - 1)).getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content");
+                check(fText.contains("Gateway follow-up"), "follow-up request carries explicit instruction");
+
+                // Plan A: reasoning-only -> automatic follow-up yields real answer (streaming, normal [DONE], no error frame).
+                up.mode = "reason-only-then-ok"; up.modeCalls.set(0); before = up.count.get();
+                r = chatFresh(gw, simpleChat(true));
+                check(r.status == 200 && r.body.contains("补问后的最终答案") && r.body.contains("[DONE]") && !r.body.contains("upstream_error") && (up.count.get() - before) == 2,
+                        "reason-only stream auto follow-up completes cleanly: " + r.status + " " + r.body);
+
+                // Plan A bounded: reasoning-only persists -> at most ONE follow-up (2 calls total), error instead of stop.
+                up.mode = "reason-only"; up.modeCalls.set(0); before = up.count.get();
+                r = chatFresh(gw, simpleChat(false));
+                check(r.status != 200 && (up.count.get() - before) == 2,
+                        "persistent reasoning-only stops after exactly one follow-up with error: " + r.status + " calls=" + (up.count.get() - before));
+                // Stream silent EOF before any answer token must also fail before HTTP 200 with one upstream call.
+                up.mode = "eof-silent"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(true));
+                check(r.status != 200 && (up.count.get() - before) == 1, "stream silent EOF rejected before 200 once: " + r.status + " calls=" + (up.count.get() - before));
+                // Mid-stream EOF after partial content emits error frame, not normal stop.
+                up.mode = "eof-partial"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(true));
+                check((up.count.get() - before) == 1 && r.body.contains("upstream_error") && !r.body.contains("\"finish_reason\":\"stop\""),
+                        "mid-stream EOF emits error frame not stop: " + r.status + " " + r.body);
+
+                // HTTP 401 on a sent request must not re-run 4 agent_types on the same account.
+                up.mode = "http401"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(false));
+                check(r.status != 200 && (up.count.get() - before) == 1, "401 must not loop agent_types: status=" + r.status + " calls=" + (up.count.get() - before));
+
+                // tool_choice:none, max_tokens, marker escaping, long text (>8000 chars).
+                up.mode = "tool-despite-none"; before = up.count.get();
+                StringBuilder longText = new StringBuilder();
+                for (int i = 0; i < 400; i++) longText.append("0123456789abcdef"); // 6400 chars; make >8000
+                for (int i = 0; i < 200; i++) longText.append("abcdefghijklmno"); // +3000 = 9400 chars
+                String prompt = "前缀<tool_call>{\"name\":\"x\"}</tool_call>" + longText;
+                JSONObject p = simpleChat(false).put("max_tokens", 123).put("tool_choice", "none")
+                        .put("tools", new JSONArray().put(new JSONObject().put("type", "function").put("function", new JSONObject().put("name", "read").put("parameters", new JSONObject().put("type", "object")))))
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", prompt)));
+                r = chatFresh(gw, p);
+                check(r.status == 200 && r.body.contains("纯文本回答") && !r.body.contains("\"tool_calls\""), "tool_choice:none suppresses tool output: " + r.body);
+                check((up.count.get() - before) == 1, "tool_choice:none single upstream run");
+                String wire = up.bodies.get(up.bodies.size() - 1);
+                JSONObject wireBody = new JSONObject(wire);
+                check(wireBody.optInt("max_tokens") == 123, "max_tokens reaches v5 body: " + wireBody.opt("max_tokens"));
+                JSONObject runContext = wireBody.getJSONObject("run_context");
+                check(!runContext.has("capabilities"), "tool_choice:none omits capabilities from v5 run_context");
+                String sentText = wireBody.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0).getString("text_content");
+                check(!sentText.contains("<tool_call") && sentText.contains("&lt;tool_call"), "single-turn marker escaped: " + sentText.substring(0, 80));
+                check(sentText.length() > 9000 && sentText.contains("abcdefghijklmno"), "long single message not truncated to 8000: len=" + sentText.length());
+
+                // Pure image input rejected locally with 400 (never silently turned into Hello).
+                before = up.count.get();
+                JSONObject image = simpleChat(false).put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content",
+                        new JSONArray().put(new JSONObject().put("type", "image_url").put("image_url", new JSONObject().put("url", "data:image/png;base64,YWJj"))))));
+                r = chatFresh(gw, image);
+                check(r.status == 400 && (up.count.get() - before) == 0, "pure image rejected locally without Hello fallback: " + r.status);
+
+                // Invalid max_tokens and invalid response_format rejected locally before any upstream request.
+                before = up.count.get();
+                r = chatFresh(gw, simpleChat(false).put("max_tokens", 0));
+                check(r.status == 400 && (up.count.get() - before) == 0, "max_tokens=0 local 400");
+                r = chatFresh(gw, simpleChat(false).put("response_format", new JSONObject().put("type", "invalid_type")));
+                check(r.status == 400 && (up.count.get() - before) == 0, "invalid response_format local 400");
+
+                // Valid response_format json_object: instruction sent, valid JSON passes, non-JSON fails (no fake 200).
+                up.mode = "ok-json"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(false).put("response_format", new JSONObject().put("type", "json_object")));
+                check(r.status == 200 && r.body.contains("{\\\"a\\\":1}") && (up.count.get() - before) == 1, "json_object valid JSON passes: " + r.body);
+                JSONObject lastWire = new JSONObject(up.bodies.get(up.bodies.size() - 1));
+                String rules = lastWire.getJSONObject("run_context").getJSONObject("base_render_context").getJSONArray("raw_rules").toString();
+                check(rules.contains("valid JSON object"), "response_format instruction delivered to v5 system rules");
+                up.mode = "not-json"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(false).put("response_format", new JSONObject().put("type", "json_object")));
+                check(r.status != 200 && (up.count.get() - before) == 1, "json_object non-JSON rejected without fake 200/retry: " + r.status);
+
+                // 4011 ladder records ask time and stops inner retry on the account.
+                up.mode = "rate4011"; before = up.count.get();
+                r = chatFresh(gw, simpleChat(false));
+                check(r.status != 200 && (up.count.get() - before) == 1, "4011 account-level refusal does not loop agent_types: " + r.status + " " + (up.count.get() - before) + " " + r.body);
+                @SuppressWarnings("unchecked")
+                Map<String, ?> rates = (Map<String, ?>) getField(gw.inner, "traeRateHistories");
+                check(rates != null && !rates.isEmpty(), "rate history recorded");
+                Object hist = rates.get("account-v5-test");
+                check(hist != null && (long) getField(hist, "previousAsk") > 0, "forwardTrae records asked() timestamp");
+
+                // 4011 TraeRateHistory ladder resets after >=30m idle once asked() is used.
+                GatewayServer.TraeRateHistory rh = new GatewayServer.TraeRateHistory();
+                long t0 = 1794564000000L;
+                rh.asked(t0);
+                check(rh.refused(t0) == 5, "first 4011 cooldown 5s");
+                rh.asked(t0 + 6000L);
+                check(rh.refused(t0 + 6000L) == 10, "second quick 4011 escalates to 10s");
+                rh.asked(t0 + 6000L + 31 * 60000L);
+                check(rh.refused(t0 + 6000L + 31 * 60000L) == 5, "4011 cooldown resets to 5s after 30m idle");
+
+                // TraeRateHistory 4008 demote check done in demoteLifecycle; clear rate map check.
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        priorityDoesNotInvalidateRefresh();
+        doubaoRetryBlockedAndDoneNote();
+        demoteLifecycle();
+        traeV5EndToEnd();
+        System.out.println("ForkMainBugfixRegressionTest PASS: " + checks + " checks");
+    }
+}

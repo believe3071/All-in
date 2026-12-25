@@ -121,6 +121,7 @@ def offlineTestMains = [
         'com.gaeul.allin.CheckinProofRegressionTest',
         'com.gaeul.allin.CheckinStatusRegressionTest',
         'com.gaeul.allin.QoderDailyStatusRegressionTest',
+        'com.gaeul.allin.ForkMainBugfixRegressionTest',
         'com.gaeul.allin.CheckinGatewayRegressionTest',
         'com.gaeul.allin.CheckinCenterRegressionTest',
         'com.gaeul.allin.WorkBuddyCheckinRegressionTest',

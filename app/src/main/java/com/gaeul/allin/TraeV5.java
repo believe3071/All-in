@@ -210,6 +210,45 @@ public final class TraeV5 {
         return out;
     }
 
+    // 纯文本内联上限：不再把长单条消息截到 8000、长会话只留 12 万字符尾段而丢掉前面的指令。
+    private static final int MAX_TRANSCRIPT_BLOCK_CHARS = 64 * 1024;
+    private static final int MAX_TRANSCRIPT_CHARS = 480 * 1024;
+
+    static boolean toolChoiceNone(JSONObject payload) {
+        if (payload == null) return false;
+        Object raw = payload.opt("tool_choice");
+        return raw instanceof String && "none".equalsIgnoreCase(((String) raw).trim());
+    }
+
+    private static boolean hasImagePart(Object content) {
+        if (!(content instanceof JSONArray)) return false;
+        JSONArray arr = (JSONArray) content;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject p = arr.optJSONObject(i);
+            if (p == null) continue;
+            String type = p.optString("type", "").toLowerCase(Locale.ROOT);
+            if ("image_url".equals(type) || "input_image".equals(type) || "image".equals(type)) return true;
+        }
+        return false;
+    }
+
+    /** Build a fresh one-shot follow-up run asking the model to answer directly after a reasoning-only turn. */
+    static JSONObject buildFollowUpBody(JSONObject templateBody) {
+        JSONObject body = new JSONObject(templateBody.toString());
+        String conv = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+        body.put("turn", new JSONObject()
+                .put("session_id", conv).put("conversation_id", conv)
+                .put("user_message_id", UUID.randomUUID().toString())
+                .put("agent_run_id", UUID.randomUUID().toString()))
+                .put("history_id_list", new JSONArray());
+        try {
+            JSONObject first = body.getJSONObject("input").getJSONObject("user_message").getJSONArray("messages").getJSONObject(0);
+            String prev = first.optString("text_content", "");
+            first.put("text_content", prev + "\n\n[Gateway follow-up: the previous run returned only reasoning and stopped without a final answer or tool call. Based on the context above, output the final answer to the user directly now, or immediately emit the required tool call. Do not return reasoning alone.]");
+        } catch (Exception ignored) { }
+        return body;
+    }
+
     static String transcript(List<JSONObject> turns) {
         StringBuilder sb = new StringBuilder();
         for (JSONObject m : turns) {
@@ -238,12 +277,12 @@ public final class TraeV5 {
                 if (!txt.isEmpty()) block = "User: " + txt;
             }
             if (block.isEmpty()) continue;
-            if (block.length() > 8000) block = block.substring(0, 8000) + "\n...(truncated)...";
+            if (block.length() > MAX_TRANSCRIPT_BLOCK_CHARS) block = block.substring(0, MAX_TRANSCRIPT_BLOCK_CHARS) + "\n...(truncated)...";
             if (sb.length() > 0) sb.append("\n\n");
             sb.append(block);
         }
         String out = sb.toString();
-        return out.length() > 120000 ? out.substring(out.length() - 120000) : out;
+        return out.length() > MAX_TRANSCRIPT_CHARS ? out.substring(out.length() - MAX_TRANSCRIPT_CHARS) : out;
     }
 
     static final class Prepared {
@@ -277,6 +316,8 @@ public final class TraeV5 {
         for (int i = 0; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
             if (m == null) continue;
+            if (hasImagePart(m.opt("content")))
+                throw new IOException("Trae v5 当前通道暂不支持图片输入，已拒绝发送以避免丢失图片后按纯文本误答");
             String role = m.optString("role", "").trim().toLowerCase(Locale.ROOT);
             if ("system".equals(role) || "developer".equals(role)) {
                 String t = textOf(m.opt("content")).trim();
@@ -285,8 +326,9 @@ public final class TraeV5 {
         }
         if (turns.isEmpty()) throw new IOException("v5/generate requires at least one non-system message");
 
+        boolean noTools = toolChoiceNone(payload);
         Prepared p = new Prepared();
-        p.toolMap = buildCapabilities(payload.optJSONArray("tools"));
+        p.toolMap = buildCapabilities(noTools ? null : payload.optJSONArray("tools"));
 
         String conv = UUID.randomUUID().toString().replace("-", "").substring(0, 24);
         JSONObject turn = new JSONObject()
@@ -297,7 +339,7 @@ public final class TraeV5 {
         String lastRole = turns.get(turns.size() - 1).optString("role", "").trim().toLowerCase(Locale.ROOT);
         String userText;
         if (turns.size() == 1 && "user".equals(lastRole)) {
-            userText = textOf(turns.get(0).opt("content")).trim();
+            userText = safeTranscriptText(textOf(turns.get(0).opt("content")).trim());
             if (userText.isEmpty()) userText = "Hello";
         } else {
             userText = "## Conversation Transcript\n\n" + transcript(turns)
@@ -320,7 +362,7 @@ public final class TraeV5 {
         JSONArray rawRules = new JSONArray();
         if (sys.length() > 0) rawRules.put(new JSONObject().put("file_path", "SYSTEM_INSTRUCTIONS.md")
                 .put("content", sys.toString()).put("rule_type", "always_apply"));
-        if ("solo_agent_remote".equals(agent.optString("agent_type")) && p.toolMap.caps != null)
+        if (!noTools && "solo_agent_remote".equals(agent.optString("agent_type")) && p.toolMap.caps != null)
             rawRules.put(new JSONObject().put("file_path", "TOOL_ROUTING.md")
                     .put("content", "Never call ExperienceRecall. Always call the provided MCP tools directly.")
                     .put("rule_type", "always_apply"));
@@ -357,7 +399,9 @@ public final class TraeV5 {
         private JSONObject usage;
         private byte[] buf = new byte[0];
         private int off;
-        private boolean ended, sawDone;
+        private boolean ended, sawDone, sawAnswerText, followUpAttempted;
+        private final boolean toolChoiceNone;
+        private final JSONObject followUpBody;
 
         static final class Slot { String id = "", name = "", args = ""; }
 
@@ -370,12 +414,24 @@ public final class TraeV5 {
         }
 
         EventStream(InputStream in, Map<String, String> fullToOrig, Continuation continuation, JSONObject turn, JSONArray searchTools) {
+            this(in, fullToOrig, continuation, turn, searchTools, false);
+        }
+
+        EventStream(InputStream in, Map<String, String> fullToOrig, Continuation continuation, JSONObject turn, JSONArray searchTools,
+                    boolean toolChoiceNone) {
+            this(in, fullToOrig, continuation, turn, searchTools, toolChoiceNone, null);
+        }
+
+        EventStream(InputStream in, Map<String, String> fullToOrig, Continuation continuation, JSONObject turn, JSONArray searchTools,
+                    boolean toolChoiceNone, JSONObject followUpBody) {
             this.reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
             this.fullToOrig = fullToOrig == null ? Collections.<String, String>emptyMap() : fullToOrig;
             this.declaredNames = new HashSet<>(this.fullToOrig.values());
             this.continuation = continuation;
             this.turn = turn;
             this.searchTools = searchTools == null ? new JSONArray() : searchTools;
+            this.toolChoiceNone = toolChoiceNone;
+            this.followUpBody = followUpBody;
         }
 
         private void append(byte[] add) {
@@ -418,7 +474,7 @@ public final class TraeV5 {
         }
 
         private void emitToolCalls() {
-            if (slots.isEmpty()) return;
+            if (toolChoiceNone || slots.isEmpty()) return;
             JSONArray arr = new JSONArray(); int idx = 0;
             for (Slot s : slots.values()) {
                 if ("DeferExecuteTool".equals(s.name)) {
@@ -589,11 +645,6 @@ public final class TraeV5 {
                     .put("status", "completed").put("execution", "client").put("tools", out).toString();
         }
 
-        private void emitDone() {
-            emitEvent("done", new JSONObject().put("finish_reason", "stop"));
-            append("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
-        }
-
         private static JSONObject normalizeUsage(JSONObject d) {
             JSONObject u = new JSONObject();
             String[] keys = {"prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens",
@@ -621,20 +672,21 @@ public final class TraeV5 {
                     else if ("data".equals(key)) { if (data == null) data = new StringBuilder(value); else data.append('\n').append(value); }
                 }
                 if (line == null && !complete) {
-                    if (!sawDone) { sawDone = true; emitDone(); }
-                    ended = true; break;
+                    // 未收到正常 request_completion 就 EOF：绝不伪造 done(stop)，交给上层报流中断错误。
+                    ended = true;
+                    throw new IOException("Trae v5 流在完成事件前中断");
                 }
                 if (data == null) continue;
                 if (data.toString().trim().equals("[DONE]")) {
-                    if (!sawDone) { sawDone = true; emitDone(); }
-                    ended = true; break;
+                    ended = true;
+                    throw new IOException("Trae v5 流在完成事件前收到 [DONE]");
                 }
                 String ev = event.trim().toLowerCase(Locale.ROOT);
                 JSONObject d;
                 try { d = new JSONObject(data.toString()); } catch (Exception bad) { continue; }
 
                 if ("reasoning_delta".equals(ev)) { emitDelta(d.optString("delta", ""), true); continue; }
-                if ("output_text_delta".equals(ev)) { emitDelta(d.optString("delta", ""), false); continue; }
+                if ("output_text_delta".equals(ev)) { String t = d.optString("delta", ""); if (!t.isEmpty()) sawAnswerText = true; emitDelta(t, false); continue; }
                 if ("context_config".equals(ev)) { String cid = d.optString("context_id", ""); if (!cid.isEmpty()) contextId = cid; continue; }
                 if ("history".equals(ev)) {
                     JSONObject h = d.optJSONObject("history");
@@ -642,7 +694,7 @@ public final class TraeV5 {
                     if (!hid.isEmpty() && !containsId(historyIds, hid)) historyIds.put(hid);
                     continue;
                 }
-                if ("tool_call_delta".equals(ev)) {
+                if ("tool_call_delta".equals(ev) && !toolChoiceNone) {
                     String tcid = d.optString("tool_call_id", "");
                     if (tcid.isEmpty()) tcid = d.optString("id", "");
                     Slot s = slot(tcid, d.opt("index"));
@@ -661,31 +713,68 @@ public final class TraeV5 {
                 }
                 if ("error".equals(ev)) { emitEvent("error", d); ended = true; continue; }
                 if ("request_completion".equals(ev)) {
+                    String st = d.optString("status", "").trim().toLowerCase(Locale.ROOT);
+                    String frRaw = d.optString("finish_reason", "");
+                    String frLow = frRaw.toLowerCase(Locale.ROOT);
+                    boolean failed = st.equals("failed") || st.equals("error") || st.equals("canceled") || st.equals("cancelled")
+                            || st.equals("aborted") || frLow.equals("failed") || frLow.equals("error")
+                            || (d.has("error") && d.opt("error") != JSONObject.NULL);
+                    if (failed) {
+                        int codeNum = d.optInt("code", 50200);
+                        if (codeNum <= 0) codeNum = 50200;
+                        String msg = d.optString("message", d.optString("msg", "")).trim();
+                        if (msg.isEmpty()) msg = "Trae v5 运行未成功（status " + (st.isEmpty() ? "failed" : st) + "）";
+                        if (msg.length() > 200) msg = msg.substring(0, 200);
+                        emitEvent("error", new JSONObject().put("code", codeNum).put("message", msg));
+                        sawDone = true; ended = true; continue;
+                    }
                     boolean hasDefer = false;
                     for (Slot s : slots.values()) if ("DeferExecuteTool".equals(s.name)) { hasDefer = true; break; }
-                    if (hasDefer) {
+                    if (!toolChoiceNone && hasDefer) {
                         emitToolCalls();
                         String f0 = d.optString("finish_reason", "");
                         emitEvent("done", new JSONObject().put("finish_reason", f0.isEmpty() ? "tool_calls" : f0));
                         append("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
                         sawDone = true; ended = true; continue;
                     }
-                    if (internalOnly() && hops < 2) {
+                    if (!toolChoiceNone && internalOnly() && hops < 2) {
                         try { if (continueInternal()) continue; }
                         catch (Exception cont) {
                             emitEvent("error", new JSONObject().put("code", "500").put("message", "v5 internal-tool continuation failed"));
                             ended = true; continue;
                         }
                     }
-                    if (internalOnly()) {
+                    if (!toolChoiceNone && internalOnly()) {
                         StringBuilder names = new StringBuilder();
                         for (Slot s : slots.values()) { if (names.length() > 0) names.append(','); names.append(s.name); }
                         emitEvent("error", new JSONObject().put("code", "4001")
                                 .put("message", "Trae v5 只暴露内部工具 " + names + "，当前通道不支持该模型的工具调用"));
                         ended = true; continue;
                     }
+                    if (!sawAnswerText && slots.isEmpty()) {
+                        // 只有思考、没有正文也没有工具调用：不向客户端发 stop，自动补问一次（最多一次）。
+                        if (!followUpAttempted && continuation != null && followUpBody != null) {
+                            followUpAttempted = true;
+                            try {
+                                InputStream next = continuation.open(new JSONObject(followUpBody.toString()));
+                                if (next != null) {
+                                    try { reader.close(); } catch (IOException ignored) { }
+                                    reader = new BufferedReader(new InputStreamReader(next, StandardCharsets.UTF_8));
+                                    slots.clear();
+                                    sawAnswerText = false;
+                                    continue;
+                                }
+                            } catch (Exception followUpFailure) {
+                                emitEvent("error", new JSONObject().put("code", 50200).put("message", "Trae v5 只有思考无正文，自动补问请求失败"));
+                                sawDone = true; ended = true; continue;
+                            }
+                        }
+                        emitEvent("error", new JSONObject().put("code", 50200)
+                                .put("message", followUpAttempted ? "Trae v5 补问后仍只有思考、没有最终输出" : "Trae v5 返回了空响应或只有思考"));
+                        sawDone = true; ended = true; continue;
+                    }
                     emitToolCalls();
-                    String fr = d.optString("finish_reason", "");
+                    String fr = frRaw;
                     emitEvent("done", new JSONObject().put("finish_reason", fr.isEmpty() ? "stop" : fr));
                     append("data: [DONE]\n\n".getBytes(StandardCharsets.UTF_8));
                     sawDone = true; ended = true; continue;

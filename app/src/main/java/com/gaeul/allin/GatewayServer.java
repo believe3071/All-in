@@ -5839,6 +5839,7 @@ public class GatewayServer extends NanoHTTPD {
                 .put("observedAt",now).put("windows",new JSONArray());
         boolean drained=!uncertain && !unlimited && positivePack && !live;
         long reset=traeCredits().observe(id,now,drained);
+        if (!drained && !uncertain) clearAccountDemote("trae-cn", id);
         if(unlimited) return allowance.put("unlimited",true);
         if(limit>0) {
             double percent=Math.max(0,Math.min(100,(used/limit)*100));
@@ -13944,6 +13945,8 @@ public class GatewayServer extends NanoHTTPD {
         GatewayAccessCatalog.preserveAccountScope(configJson,staged);
         persistConfigStrict(staged);
         String savedId = saved.optString("id", "");
+        // 重新登录拿到新凭据并写回同一账号槽位：旧的 refresh 吊销 24h 降级不能再封新凭据。
+        clearAccountDemote(provider, savedId);
         if("workbuddy".equals(provider))WorkBuddyRenewalLog.add(configFile,storedTokenIdentity(saved),
                 WorkBuddyRenewalLog.Source.LOGIN,false,false,WorkBuddyRenewalLog.Event.LOGIN,saved,null);
         invalidateBillingDisplayName(provider, savedId);
@@ -24495,7 +24498,7 @@ public class GatewayServer extends NanoHTTPD {
 
     private Attempt forwardTraeV5Once(RouteTarget target,JSONObject payload,boolean stream,String requested,
                                       PrivacyMasker.Session mask,ContextGuard.Result guard,RequestContext req,
-                                      String agentType,boolean ownsContext,long firstByteBudgetMs) {
+                                      String agentType,boolean ownsContext,long firstByteBudgetMs,TraeResponseFormat format) {
         Attempt out=new Attempt(); out.providerId=target.providerId; out.modelRef=target.providerId+"/"+target.upstreamModel;
         HttpURLConnection conn=null; TraeStream ts=null; boolean handoff=false;
         java.util.List<HttpURLConnection> contConns=new java.util.ArrayList<>();
@@ -24506,8 +24509,23 @@ public class GatewayServer extends NanoHTTPD {
             String displayName=meta==null?"":meta.optString("modelName","");
             boolean maxMode=meta!=null && meta.optBoolean("maxMode",false);
             String modelKey=maxMode && !meta.optString("base","").isEmpty()?meta.optString("base"):target.upstreamModel;
-            TraeV5.Prepared prepared=TraeV5.prepare(payload,account,modelKey,displayName,agentType,maxMode);
-            conn=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeAuth.MODEL_HOST+"/api/agent/v5/generate");
+            TraeV5.Prepared prepared;
+            try {
+                prepared=TraeV5.prepare(payload,account,modelKey,displayName,agentType,maxMode);
+            } catch(Exception badInput) {
+                out.ok=false; out.status=400; out.localRejection=true; out.protocolFailure=false;
+                out.body=badInput.getMessage()==null?"Trae v5 请求内容不受支持":badInput.getMessage();
+                out.response=traeErrorResponse(out,new JSONArray());
+                return out;
+            }
+            int catalogMax=meta==null?0:meta.optInt("maxOutput",0);
+            Object mt=payload.has("max_completion_tokens")?payload.opt("max_completion_tokens"):payload.opt("max_tokens");
+            int requestedMax=mt instanceof Number?((Number)mt).intValue():0;
+            int outputLimit=catalogMax>0?(requestedMax>0?Math.min(requestedMax,catalogMax):catalogMax):requestedMax;
+            if(outputLimit>0) prepared.body.put("max_tokens",outputLimit);
+            String origin=traeTestOrigin==null?TraeAuth.MODEL_HOST:traeTestOrigin;
+            boolean encryptBody=traeTestOrigin==null && !TraeAuth.hasFixtureBase() && configJson.optBoolean("traeBodyEncrypt",true);
+            conn=(req==null?NetworkPolicy.capture():req.network).openHttp(origin+"/api/agent/v5/generate");
             conn.setInstanceFollowRedirects(false); conn.setRequestMethod("POST"); conn.setDoOutput(true);
             conn.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
             conn.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
@@ -24515,7 +24533,7 @@ public class GatewayServer extends NanoHTTPD {
             conn.setRequestProperty("Accept-Encoding","gzip"); conn.setRequestProperty("Connection","close");
             // The official 3.4.x client seals v5 bodies too (X-Request-Pin / X-Requested-At, AES-256-GCM);
             // upstream decrypts when the pin headers are present and still accepts plaintext without them.
-            byte[] bytes=traeV5WireBody(conn,prepared.body,configJson.optBoolean("traeBodyEncrypt",true)); conn.setFixedLengthStreamingMode(bytes.length);
+            byte[] bytes=traeV5WireBody(conn,prepared.body,encryptBody); conn.setFixedLengthStreamingMode(bytes.length);
             if(req!=null){req.check();req.attach(conn);}
             conn.connect();
             if(req!=null)req.check();
@@ -24548,13 +24566,13 @@ public class GatewayServer extends NanoHTTPD {
             final JSONObject contTurn=prepared.body.getJSONObject("turn");
             TraeV5.Continuation continuation=body->{
                 try {
-                HttpURLConnection c=(req==null?NetworkPolicy.capture():req.network).openHttp(TraeAuth.MODEL_HOST+"/api/agent/v5/generate");
+                HttpURLConnection c=(req==null?NetworkPolicy.capture():req.network).openHttp(origin+"/api/agent/v5/generate");
                 c.setInstanceFollowRedirects(false); c.setRequestMethod("POST"); c.setDoOutput(true);
                 c.setConnectTimeout((int)Math.max(1,Math.min(20000,req==null?20000:req.remainingMillis())));
                 c.setReadTimeout((int)Math.max(1,Math.min(300000,req==null?300000:req.remainingMillis())));
                 for(Map.Entry<String,String> h:TraeV5.headers(account).entrySet()) c.setRequestProperty(h.getKey(),h.getValue());
                 c.setRequestProperty("Accept-Encoding","gzip"); c.setRequestProperty("Connection","close");
-                byte[] bb=traeV5WireBody(c,body,configJson.optBoolean("traeBodyEncrypt",true)); c.setFixedLengthStreamingMode(bb.length);
+                byte[] bb=traeV5WireBody(c,body,encryptBody); c.setFixedLengthStreamingMode(bb.length);
                 if(req!=null){req.check();req.attach(c);}
                 c.connect();
                 try(OutputStream os=c.getOutputStream()){os.write(bb);}
@@ -24568,11 +24586,16 @@ public class GatewayServer extends NanoHTTPD {
                 catch(Exception e){ throw new IOException(e); }
             };
             TraeUsage usage=new TraeUsage(U_ROW.get());
-            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools),payload.optJSONArray("tools"),requested,req,usage,0,null);
+            boolean noTools=TraeV5.toolChoiceNone(payload);
+            ts=new TraeStream(new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools,noTools,TraeV5.buildFollowUpBody(prepared.body)),
+                    noTools?null:payload.optJSONArray("tools"),requested,req,usage,outputLimit,format==null?null:format.output(mask,configJson.optJSONObject("middleware")));
             ts.firstByteBudget(firstByteBudgetMs);
             try { ts.prime(); }
             catch(TraeProtocol.UpstreamError rejected) {
-                return traeV5Fail(out,target.account.optString("id"),rejected.status,rejected.safeMessage+"（code "+rejected.code+"）",rejected.code);
+                Attempt failed=traeV5Fail(out,target.account.optString("id"),rejected.status,rejected.safeMessage+"（code "+rejected.code+"）",rejected.code);
+                // 已进入流内的失败（非 4011/4008 账号额度/限流）：不在其他账号自动重放已发请求。
+                if(failed.status>=500 && !"4011".equals(rejected.code)){failed.switchAccount=false;failed.protocolFailure=true;}
+                return failed;
             }
             // 排队超时换号：Trae 的排队是流内事件（queue_begin / request_wait_in_queue），不是失败状态。
             long queueBudget=traeQueueWaitMs();
@@ -24603,7 +24626,9 @@ public class GatewayServer extends NanoHTTPD {
             addCorsHeaders(out.response);applyGuardHeaders(out.response,guard);out.response.addHeader("X-Magpie-Served-By",out.modelRef);
             out.ok=true;out.status=200;return out;
         } catch(TraeProtocol.UpstreamError e) {
-            return traeV5Fail(out,target.account==null?"":target.account.optString("id"),e.status,e.safeMessage+"（code "+e.code+"）",e.code);
+            Attempt failed=traeV5Fail(out,target.account==null?"":target.account.optString("id"),e.status,e.safeMessage+"（code "+e.code+"）",e.code);
+            if(failed.status>=500 && !"4011".equals(e.code)){failed.switchAccount=false;failed.protocolFailure=true;}
+            return failed;
         } catch(Exception e) {
             out.transportKind=FailureLayers.transportName(e);
             boolean preSendNetwork=!out.sent && !"other".equals(out.transportKind) && !"none".equals(out.transportKind);
@@ -24649,14 +24674,46 @@ public class GatewayServer extends NanoHTTPD {
             java.util.LinkedHashSet<String> types=new java.util.LinkedHashSet<>();
             types.add(TraeV5.agentType(target.upstreamModel));
             types.add("solo_agent_remote"); types.add("solo_agent_lite"); types.add("chat_v3");
+            // response_format 与 max_tokens 在任何上游字节发出前本地校验，失败直接 400 不发包。
+            TraeResponseFormat format;
+            try {
+                format=TraeResponseFormat.from(payload);
+                Object mt=payload.has("max_completion_tokens")?payload.opt("max_completion_tokens"):payload.opt("max_tokens");
+                if(mt!=null && mt!=JSONObject.NULL) {
+                    if(!(mt instanceof Number)||!Double.isFinite(((Number)mt).doubleValue())
+                            ||((Number)mt).doubleValue()!=Math.rint(((Number)mt).doubleValue())
+                            ||((Number)mt).doubleValue()<1||((Number)mt).doubleValue()>Integer.MAX_VALUE)
+                        throw new IOException("invalid max_tokens");
+                }
+            } catch(Exception invalidParam) {
+                out.status=400; out.localRejection=true; out.ok=false;
+                out.body="Trae v5 参数无效："+(invalidParam.getMessage()==null?"response_format/max_tokens":invalidParam.getMessage());
+                out.response=errorResponse(400,out.body); return out;
+            }
+            JSONObject v5Payload=payload;
+            if(format!=null) {
+                JSONArray tools=payload.optJSONArray("tools");
+                boolean nativeTools=tools!=null && tools.length()>0 && !TraeV5.toolChoiceNone(payload);
+                JSONArray msgs=new JSONArray().put(new JSONObject().put("role","system").put("content",format.instruction(nativeTools)));
+                JSONArray orig=payload.optJSONArray("messages");
+                for(int i=0;orig!=null&&i<orig.length();i++) msgs.put(orig.opt(i));
+                v5Payload=new JSONObject(payload.toString()).put("messages",msgs);
+            }
+            // 记录每次真实发起前的时间，让 4011 阶梯冷却能在空闲 30 分钟后识别并重置阶梯。
+            traeRateHistory(selectedAccount).asked(System.currentTimeMillis());
             Attempt last=null;
             for(String type:types) {
                 if(req!=null) req.check();
-                Attempt a=forwardTraeV5Once(target,payload,stream,requested,mask,guard,req,type,ownsContext,0L);
+                Attempt a=forwardTraeV5Once(target,v5Payload,stream,requested,mask,guard,req,type,ownsContext,0L,format);
                 if(a!=null && a.ok) { traeRateHistory(selectedAccount).answered(); clearAccountDemote("trae-cn",selectedAccount); return a; }
                 if(a!=null) last=a;
-                // 账号级失败（额度耗尽/限流/鉴权被拒）：同一账号不再换 agent_type 重试，直接交给调度器换下一个号。
-                if(a!=null && a.accountExhausted) return a;
+                // 请求一旦发出（a.sent），超时/断流/非 400·404·422 拒绝或协议失败都绝不换 agent_type 重发
+                // （重发会生成新 agent_run_id，上游已扣额度时造成重复扣费）；仅 400/404/422 模型/通道拒绝
+                // 且非本地参数拒绝时允许尝试下一个 agent_type。
+                boolean retryAgentType=a!=null && a.sent && !a.localRejection && !a.accountExhausted
+                        && !a.switchAccount && !a.protocolFailure && !a.queueTimeout
+                        && (a.status==400 || a.status==404 || a.status==422);
+                if(!retryAgentType) return a;
             }
             if(last==null) {
                 out.status=502; out.body="Trae v5 未返回可用结果"; out.ok=false;
