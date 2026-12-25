@@ -16845,8 +16845,9 @@ public class GatewayServer extends NanoHTTPD {
         if(java.util.Arrays.asList("trae-cn","doubao-work","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
         long now=System.currentTimeMillis();String hint=attempt.retryAfter;
         if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
-        long until=auth ? now+REST_FAIL_MS :
-                Math.min(now+CooldownFeedback.MAX_MS,CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS));
+        long until=auth ? now+REST_FAIL_MS : Math.min(now+CooldownFeedback.MAX_MS,
+                Math.max(CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS),
+                        CooldownFeedback.upstreamResetAt(attempt.body,now)));
         java.util.concurrent.ConcurrentHashMap<String,Long> holds=conversationRefusals();
         if(holds.size()>=4096)holds.entrySet().removeIf(row->row.getValue()<=now);
         String key=auth ? workBuddyAuthHoldKey(target) : restKeyOf(target);
@@ -17624,7 +17625,7 @@ public class GatewayServer extends NanoHTTPD {
         int patienceRounds=0;
         List<RouteTarget> roundCandidates=candidates;
         boolean enabled = config.optBoolean("enabled", true);
-        int maxTargets = enabled ? Math.max(1, Math.min(100, config.optInt("maxTargets", 3))) : 1;
+        int maxTargets = enabled ? Math.max(1, Math.min(100, config.optInt("maxTargets", 9))) : 1;
         int maxAttempts = enabled ? Math.max(1, Math.min(64, config.optInt("maxAttempts", 8))) : 1;
         long duration = RequestTiming.attemptMillis(config);
         CommercialKeyPool.Budget budget = CommercialKeyPool.Budget.deferred(() -> System.nanoTime()/1000000L, maxAttempts, duration);
@@ -18048,13 +18049,13 @@ public class GatewayServer extends NanoHTTPD {
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
                         rememberAccountRefusal(target,last);
-                    // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx / 无码 429 若只做本次
+                    // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx 若只做本次
                     // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
-                    // 已有明确业务码的（4011/4008/5900000/4001）仍走各自专门冷却。
+                    // 429 是限流窗口而非账号失效：按模型冷却到上游恢复时刻，不连坐同账号其它模型，
+                    // 让路由组顺序主备继续往下切。已有明确业务码的仍走各自专门冷却。
                     if(!last.ok && last.sent && accountSwitchAllowed(last) && !skipBare429Cooldown
                             && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
-                            && (last.status==401 || last.status==402 || last.status==403
-                                || last.status==429 || last.status>=500)) {
+                            && (last.status==401 || last.status==402 || last.status==403 || last.status>=500)) {
                         String failureBody=last.body==null?"":last.body;
                         boolean typedCode=failureBody.contains("code 4011")||failureBody.contains("code 4008")
                                 ||failureBody.contains("code 5900000")||failureBody.contains("code 4001");
@@ -19829,7 +19830,7 @@ public class GatewayServer extends NanoHTTPD {
         if(attempt.localRejection&&ProviderRetryPolicy.safeRetryAfter(hint)==null)return attempt.response;
         long now=System.currentTimeMillis(),remaining=(target!=null&&"raccoon".equals(target.providerId))?raccoonRateWait(target,now):rateRestRemaining(target,now);
         if(persistRateCooldown&&!attempt.localRejection&&target!=null&&target.commercialCandidates==null&&!"trae-cn".equals(target.providerId)) {
-            long wait=CooldownFeedback.waitMillis(hint,remaining,now);rateRest(target,wait,attempt.callObservation==null?null:attempt.callObservation.snapshot());remaining=Math.max(remaining,wait);
+            long wait=CooldownFeedback.waitMillis(hint,attempt.body,remaining,now);rateRest(target,wait,attempt.callObservation==null?null:attempt.callObservation.snapshot());remaining=Math.max(remaining,wait);
         }
         JSONObject body=CooldownFeedback.body(target==null?"gateway":target.providerId,attempt.body,hint,remaining,now);
         if(attempt.localRejection){JSONObject detail=body.getJSONObject("error");detail.put("cooldown_source","gateway");detail.put("message",(target==null?"gateway":target.providerId)+" 正在限流冷却，请在 "+detail.optLong("retry_after")+" 秒后重试（网关剩余等待时间，不保证上游届时恢复）");}
