@@ -128,7 +128,7 @@ public final class WorkBuddyQuotaGatewayHttpTest {
                 expect("14018".equals(code) ? result.body.contains(message) : result.body.contains("rate_limit_error"),
                         "minute rate limit and exhausted credit remain distinct");
                 post(gateway.port(), CHAT, input("workbuddy/" + ALIAS, CHAT, false), null);
-                expect(upstream.requests.size() == 2, "unrelated 429 does not cool the alias");
+                expect(upstream.requests.size() == 1, "bare 429 demotes the account, so the alias is skipped");
             }
         }
         long reset = System.currentTimeMillis() / 1000 * 1000 + 7200000;

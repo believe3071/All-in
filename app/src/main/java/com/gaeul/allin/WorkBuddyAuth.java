@@ -320,19 +320,38 @@ final class WorkBuddyAuth {
     }
     static boolean definitelyNotSent(Throwable failure){return failure instanceof Failure&&((Failure)failure).notSent;}
     static Map<String,String> refreshHeaders(String host,JSONObject account)throws IOException {
+        boolean ai="www.workbuddy.ai".equalsIgnoreCase(host);
         Map<String,String> headers=new LinkedHashMap<>();
         headers.put("Host",host);
         headers.put("Connection","close");
         headers.put("Content-Type","application/json");
-        headers.put("Accept","application/json");
+        headers.put("Accept","application/json, text/plain, */*");
         headers.put("Accept-Encoding","identity");
-        headers.put("User-Agent",userAgent("www.workbuddy.ai".equalsIgnoreCase(host)));
+        headers.put("User-Agent",WorkBuddyPolicy.daemonUserAgent(ai));
         headers.put("Content-Length","2");
+        headers.put("X-Request-ID",UUID.randomUUID().toString().replace("-",""));
+        headers.put("X-Requested-With","XMLHttpRequest");
+        headers.put("X-Product","SaaS");
+        String access=account==null?"":account.optString("access",account.optString("token","")).trim();
+        if(!access.isEmpty()&&safe(access))headers.put("Authorization","Bearer "+access);
+        String uid=account==null?"":account.optString("uid","").trim();
+        if(!uid.isEmpty()&&safe(uid))headers.put("X-User-Id",uid);
         headers.put("X-Refresh-Token",account.optString("refresh"));
         headers.put("X-Auth-Refresh-Source","plugin");
-        headers.put("X-Domain",account.optString("domain",host));
+        String domain=account==null?"":account.optString("domain","").trim();
+        headers.put("X-Domain",ai?"www.workbuddy.ai":(domain.isEmpty()?"www.workbuddy.cn":domain));
+        headers.put("X-Client-Version",WorkBuddyPolicy.app(ai));
+        headers.put("X-Client-Platform",WorkBuddyPolicy.CLIENT_PLATFORM);
+        headers.put("X-Client-Product",ai?"workbuddy-ai":"WorkBuddy");
+        if(!ai) { String dev=WorkBuddyPolicy.deviceToken(account); if(!dev.isEmpty()) headers.put("X-Device-Token",dev); }
         String enterprise=WorkBuddyLogin.enterpriseValue(account);
         if(!enterprise.isEmpty()){headers.put("X-Enterprise-Id",enterprise);headers.put("X-Tenant-Id",enterprise);}
+        String trace=UUID.randomUUID().toString().replace("-",""),span=trace.substring(0,16);
+        headers.put("X-Trace-ID",trace);
+        headers.put("X-B3-TraceId",trace);
+        headers.put("X-B3-SpanId",span);
+        headers.put("X-B3-Sampled","1");
+        headers.put("b3",trace+"-"+span+"-1-");
         return headers;
     }
     // Only a specific denial invalidates a CN grant. Ignore arbitrary descriptions and request IDs.

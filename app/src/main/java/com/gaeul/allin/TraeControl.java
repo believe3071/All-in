@@ -283,6 +283,8 @@ public final class TraeControl implements AutoCloseable {
                 if(status.opt("checked_in") instanceof Boolean) safe.put("checked_in",status.optBoolean("checked_in"));
                 for(String key:new String[]{"credits","extra_credits"}) { Object v=status.opt(key); if(v instanceof Number) { double d=((Number)v).doubleValue(); if(!Double.isNaN(d) && !Double.isInfinite(d) && d>=0) safe.put(key,v); } }
                 out.put("status",safe);if(safe.has("credits"))out.put("credits",safe.opt("credits")); }
+            Object credit=raw.opt("credit");
+            if(credit instanceof Number && ((Number)credit).doubleValue()>0) out.put("credit",credit);
             return out;
         }
     }

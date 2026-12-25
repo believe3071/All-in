@@ -359,7 +359,24 @@ public final class TraeAuth {
         String base="/trae/api/v2/ug/checkin_credits/"; JSONObject first=checkinCall(a,base+"status",network,ctx);String code=businessCode(first);if(!code.isEmpty()&&!code.equals("0"))throw new Failure("checkin_status_rejected");JSONObject out=new JSONObject();out.put("status",first);
         if(!claim){out.put("outcome","status");return out;}if(first.optBoolean("checked_in",false)){out.put("outcome","done");return out;}if(!first.has("enable")||!first.optBoolean("enable",false)){out.put("outcome",first.has("enable")?"inactive":"unknown");return out;}
         JSONObject response=checkinCall(a,base+"claim",network,ctx);out.put("claim",response);code=businessCode(response);if("9074".equals(code)){out.put("outcome","ineligible");out.put("message","9074：上游拒绝签到；此版本不执行备用请求");return out;}if("9095".equals(code)){out.put("outcome","ineligible");return out;}if(!code.isEmpty()&&!code.equals("0")){out.put("outcome","rejected");return out;}
-        try {JSONObject after=checkinCall(a,base+"status",network,ctx);out.put("status",after);String c=businessCode(after);out.put("outcome",(c.isEmpty()||c.equals("0"))&&after.optBoolean("checked_in",false)?"done":"unknown");}catch(Exception e){out.put("outcome","unknown");}return out;
+        try {JSONObject after=checkinCall(a,base+"status",network,ctx);out.put("status",after);String c=businessCode(after);out.put("outcome",(c.isEmpty()||c.equals("0"))&&after.optBoolean("checked_in",false)?"done":"unknown");Double credit=checkinCredit(response,after);if(credit!=null)out.put("credit",credit);}catch(Exception e){out.put("outcome","unknown");}return out;
+    }
+    /**
+     * Trae CN 当日签到积分就是 status 的 credits（每天 50，随账号档位不同），不是余额、也不能与
+     * extra_credits 相加：真实账号 status 同时带 credits 与 extra_credits，而当日只发 credits 这一份
+     * （magpie 0.2.21 实测结论，magpie-community/plugins@ba9801c）。claim 若自带 credits/extra_credits 优先取。
+     */
+    private static Double checkinCredit(JSONObject claim,JSONObject status) {
+        for(JSONObject source:new JSONObject[]{claim,status}) {
+            if(source==null)continue;
+            for(String key:new String[]{"credits","extra_credits"}) {
+                Object v=source.opt(key);
+                if(!(v instanceof Number))continue;
+                double n=((Number)v).doubleValue();
+                if(Double.isFinite(n)&&n>0&&n<1e12)return n;
+            }
+        }
+        return null;
     }
     // Consumer login may report either registered China domain. Never accept suffix matches.
     static boolean consumerCallbackHost(String value,boolean authOnly) {

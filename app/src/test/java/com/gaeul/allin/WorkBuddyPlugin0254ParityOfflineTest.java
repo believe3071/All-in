@@ -91,8 +91,8 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         JSONObject acc = oauthAccount("a1", longAccess, "r-old", (nowSec + 27 * 86400L) * 1000L, now + 5000L);
 
         Map<String, String> headers = WorkBuddyAuth.refreshHeaders("copilot.tencent.com", acc);
-        check("WorkBuddy/5.12.5".equals(WorkBuddyAuth.refreshHeaders("www.workbuddy.ai",acc).get("User-Agent")), "international refresh version");
-        check("WorkBuddy/5.13.2".equals(headers.get("User-Agent")), "refresh must send WorkBuddy/5.13.2 UA: " + headers);
+        check("workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0".equals(WorkBuddyAuth.refreshHeaders("www.workbuddy.ai",acc).get("User-Agent")), "international refresh daemon UA");
+        check("WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0".equals(headers.get("User-Agent")), "refresh must send official daemon UA: " + headers);
         check("r-old".equals(headers.get("X-Refresh-Token")), "refresh header carries refresh token");
         check("plugin".equals(headers.get("X-Auth-Refresh-Source")), "refresh source is plugin");
 
@@ -150,8 +150,8 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
         WorkBuddyLogin.Flow flow = WorkBuddyLogin.begin("workbuddy",
                 (p, m, path, h, b) -> WorkBuddyLogin.call(p, m, path, h, b, mockFactory));
         check("st1".equals(flow.state), "login flow started");
-        check(seenUa.size() == 1 && "WorkBuddy/5.13.2".equals(seenUa.get(0)),
-                "WorkBuddyLogin.call must carry User-Agent WorkBuddy/5.13.2: " + seenUa);
+        check(seenUa.size() == 1 && "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0".equals(seenUa.get(0)),
+                "WorkBuddyLogin.call must carry official daemon User-Agent: " + seenUa);
     }
 
     // ------------------------------------------------------------------ 3: 提前滚续 + 退避 + 降级保活 + 免写盘

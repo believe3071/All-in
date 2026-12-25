@@ -2902,6 +2902,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(before!=null && refreshedCandidate!=null && WorkBuddyAuth.tokensChanged(before,refreshedCandidate))
                     trace.add(refreshValueRotated(provider,value,refreshedCandidate.optString("refresh","")) ?
                             WorkBuddyRenewalLog.Event.ROTATED:WorkBuddyRenewalLog.Event.UPDATED,refreshedCandidate,null);
+                clearAccountDemote(provider,refreshCandidateId(account,id));
                 if (workBuddyRecoveryProbe) clearWorkBuddyUnknownProbe(provider, value);
                 return refreshedCandidate;
             } catch (TokenMaintenance.Deferred deferred) {
@@ -2927,6 +2928,9 @@ public class GatewayServer extends NanoHTTPD {
                     // 上游明确撤销授权（国内版普通 401 单独退避）：立即升级为永久 SPENT(s)，不再浪费恢复试探
                     markWorkBuddyUnknownProbeExhausted(provider, value);
                     noteSpentRefreshFence(provider, value);
+                    // refresh 被吊销（12153）不会自愈：长封到次日，不等 15 分钟降级到期
+                    demoteAccount(provider,refreshCandidateId(account,id),
+                            System.currentTimeMillis()+ACCOUNT_REVOKED_DEMOTE_MS);
                 } else if (failure.transientEdgeRefusal) {
                     // 边缘明确瞬时拒收：释放新预登记；若是恢复试探也不消耗试探配额
                     releaseReservedRefreshFence(reservation);
@@ -4127,6 +4131,11 @@ public class GatewayServer extends NanoHTTPD {
                 // The status balance is not evidence of this attempt's newly granted reward.
                 JSONObject result=new JSONObject().put("outcome",raw.optString("outcome","unknown"));
                 if("done".equals(raw.optString("outcome"))){JSONObject status=raw.optJSONObject("status");result.put("verified",status!=null&&Boolean.TRUE.equals(status.opt("checked_in"))).put("evidenceType","official_status").put("message","今日签到状态已确认；上游未提供本次新增奖励数额");}
+                Object credit=raw.opt("credit");
+                if("done".equals(raw.optString("outcome")) && credit instanceof Number && ((Number)credit).doubleValue()>0) {
+                    String amount=java.math.BigDecimal.valueOf(((Number)credit).doubleValue()).stripTrailingZeros().toPlainString();
+                    result.put("outcome","claimed").put("credit",credit).put("message","本次领取 "+amount+" 积分。");
+                }
                 return result;
             }
             if("zcode".equals(provider)) {
@@ -16922,14 +16931,18 @@ public class GatewayServer extends NanoHTTPD {
             JSONObject error = root.optJSONObject("error");
             String code = error == null ? root.optString("code", "") : error.optString("code", root.optString("code", ""));
             String type = error == null ? root.optString("type", "") : error.optString("type", "");
-            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type);
+            String message = error == null ? "" : error.optString("message", "");
+            if (message.isEmpty()) message = root.optString("msg", root.optString("message", ""));
+            return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type)
+                    || (status == 429 && ("14003".equals(code)
+                            || message.toLowerCase(java.util.Locale.ROOT).contains("too many requests")));
         } catch (RuntimeException malformed) { return false; }
     }
 
     private static boolean workBuddyRateOrQuotaCode(String code) {
         switch (code) {
             case "rate_limit": case "rate_limit_error": case "rate_limit_exceeded": case "requests_rate_limited":
-            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted":
+            case "quota_exceeded": case "insufficient_quota": case "credits_exhausted": case "14003":
                 return true;
             default: return false;
         }
@@ -18023,6 +18036,19 @@ public class GatewayServer extends NanoHTTPD {
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
                         rememberAccountRefusal(target,last);
+                    // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx / 无码 429 若只做本次
+                    // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
+                    // 已有明确业务码的（4011/4008/5900000/4001）仍走各自专门冷却。
+                    if(!last.ok && last.sent && accountSwitchAllowed(last) && !skipBare429Cooldown
+                            && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
+                            && (last.status==401 || last.status==402 || last.status==403
+                                || last.status==429 || last.status>=500)) {
+                        String failureBody=last.body==null?"":last.body;
+                        boolean typedCode=failureBody.contains("code 4011")||failureBody.contains("code 4008")
+                                ||failureBody.contains("code 5900000")||failureBody.contains("code 4001");
+                        if(!typedCode) demoteAccount(target.providerId,target.account.optString("id"),
+                                System.currentTimeMillis()+ACCOUNT_DEMOTE_MS);
+                    }
                     if (last.ok) {
                         success = true;
                         if(request!=null && last.affinitySemanticComplete) request.affinitySemantic.set(true);
@@ -19364,8 +19390,12 @@ public class GatewayServer extends NanoHTTPD {
     /** 其它失败（5xx/网络/403/404/408）：短暂回避 */
     private static final long REST_FAIL_MS = 30L * 1000L;
 
-    /** Trae 4008 额度不足：跨请求降级保持 30 分钟，避免每次新请求都先撞空号。 */
+    /** 账号级故障后的降级保持：无码 401/5xx 也记，避免下一请求按优先度重新撞回坏号。 */
+    private static final long ACCOUNT_DEMOTE_MS = 15L * 60L * 1000L;
+    /** Trae 4008/5900000 额度不足：比无码故障保持更久，避免每次新请求都先撞空号。 */
     private static final long TRAE_CREDIT_DEMOTE_MS = 30L * 60L * 1000L;
+    /** refresh 吊销（12153）不会自愈，长封到次日，只能重登恢复。 */
+    private static final long ACCOUNT_REVOKED_DEMOTE_MS = 24L * 60L * 60L * 1000L;
     private java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil;
     private synchronized java.util.concurrent.ConcurrentHashMap<String, Long> accountDemoteUntil() {
         if (accountDemoteUntil == null) accountDemoteUntil = new java.util.concurrent.ConcurrentHashMap<>();
@@ -20995,6 +21025,7 @@ public class GatewayServer extends NanoHTTPD {
                         payload.put("tool_choice",new JSONObject().put("type","function").put("function",new JSONObject().put("name",encodedChoice)));
                     harnessReport=new WorkBuddyHarnessPolicy.Report();
                     payload=WorkBuddyRequestPolicy.transform(payload, true, harnessReport);
+                    WorkBuddyPolicy.injectOfficialBodyFields(payload, "workbuddy-ai".equals(target.providerId));
                     RequestContext context=REQUEST_CONTEXT.get();
                     if(context!=null && !context.authScope.isEmpty() && target.apiKey!=null && !target.apiKey.isEmpty()
                             && target.upstreamModel!=null && payload.optJSONArray("tools")!=null) {
@@ -21190,8 +21221,7 @@ public class GatewayServer extends NanoHTTPD {
                 conn.setRequestProperty(header.getKey(),header.getValue());
             }
             if ("raccoon".equals(target.providerId)) {
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-                conn.setRequestProperty("Accept", "text/event-stream, application/json");
+                RaccoonOfficialHeaders.apply(conn);
                 conn.setRequestProperty("X-RACCOON-Call-Kind", "session_turn");
                 String racSession = raccoonSessionId(target, U_SESSION.get(), payload);
                 if (!racSession.isEmpty()) {
