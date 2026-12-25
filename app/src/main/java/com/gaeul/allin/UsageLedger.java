@@ -185,6 +185,8 @@ public class UsageLedger {
         public transient boolean liveSynced;
         /** Bounded transport metadata, never prompt/header/credential material. */
         public long outboundAt, queuedMs;
+        /** Trae v5 upstream queue observation (not gateway admission queuedMs). */
+        public long traeQueueMs; public int traeQueuePos;
         WorkBuddyFailure workBuddyFailure;
         public String failureKind="", upstreamErrorCode="", upstreamRetryAfter="";
         public String failurePhase="", transportKind="";
@@ -1664,6 +1666,7 @@ public class UsageLedger {
                 if (r.channel != null && !r.channel.isEmpty()) o.put("channel", r.channel);
                 o.put("usageSource", r.effectiveUsageSource());
                 o.put("outboundAt",r.outboundAt); o.put("queuedMs",r.queuedMs);
+                if(r.traeQueueMs>0) o.put("traeQueueMs",r.traeQueueMs); if(r.traeQueuePos>0) o.put("traeQueuePos",r.traeQueuePos);
                 o.put("failureKind",r.failureKind); o.put("upstreamErrorCode",r.upstreamErrorCode); o.put("upstreamRetryAfter",r.upstreamRetryAfter);
                 if (r.failurePhase != null && !r.failurePhase.isEmpty()) o.put("failurePhase", r.failurePhase);
                 if (r.transportKind != null && !r.transportKind.isEmpty()) o.put("transportKind", r.transportKind);
@@ -1719,6 +1722,7 @@ public class UsageLedger {
             r.accountId = o.optString("accountId", "");
             r.channel = o.optString("channel", "");
             r.outboundAt=o.optLong("outboundAt",0); r.queuedMs=o.optLong("queuedMs",0);
+            r.traeQueueMs=o.optLong("traeQueueMs",0); r.traeQueuePos=o.optInt("traeQueuePos",0);
             r.failureKind=o.optString("failureKind",""); r.upstreamErrorCode=o.optString("upstreamErrorCode",""); r.upstreamRetryAfter=o.optString("upstreamRetryAfter","");
             r.failurePhase=o.optString("failurePhase",""); r.transportKind=o.optString("transportKind","");
             r.upstreamHttpStatus=o.optInt("upstreamHttpStatus",0);
@@ -1988,6 +1992,7 @@ public class UsageLedger {
                 o.put("accountId", r.accountId);
                 if (r.channel != null && !r.channel.isEmpty()) o.put("channel", r.channel);
                 o.put("outboundAt",r.outboundAt); o.put("queuedMs",r.queuedMs);
+                if(r.traeQueueMs>0) o.put("traeQueueMs",r.traeQueueMs); if(r.traeQueuePos>0) o.put("traeQueuePos",r.traeQueuePos);
                 putFailureMetadata(o, r);
                 o.put("cacheSource", r.cacheSource); o.put("reasoningSource", r.reasoningSource);
                 o.put("cacheInputTokens", r.cacheInputTokens >= 0 && !"partial".equals(r.cacheSource) ? r.cacheInputTokens : JSONObject.NULL);
@@ -2614,6 +2619,8 @@ public class UsageLedger {
             o.put("tries", r.tries);
             o.put("usageSource", r.effectiveUsageSource());
             o.put("durationMs", r.ms);
+            if (r.traeQueueMs > 0) o.put("traeQueueMs", r.traeQueueMs);
+            if (r.traeQueuePos > 0) o.put("traeQueuePos", r.traeQueuePos);
             if (r.ttft >= 0) o.put("ttft", r.ttft);
             putFailureMetadata(o, r);
             if (r.err != null && !r.err.isEmpty()) o.put("error", r.err);
