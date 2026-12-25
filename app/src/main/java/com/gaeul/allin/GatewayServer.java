@@ -16947,6 +16947,7 @@ public class GatewayServer extends NanoHTTPD {
             String message = error == null ? "" : error.optString("message", "");
             if (message.isEmpty()) message = root.optString("msg", root.optString("message", ""));
             return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type)
+                    || body.contains("usage exceeds frequency limit")
                     || (status == 429 && ("14003".equals(code)
                             || message.toLowerCase(java.util.Locale.ROOT).contains("too many requests")));
         } catch (RuntimeException malformed) { return false; }
@@ -16954,7 +16955,7 @@ public class GatewayServer extends NanoHTTPD {
 
     private static boolean workBuddyRateOrQuotaCode(String code) {
         switch (code) {
-            case "rate_limit": case "rate_limit_error": case "rate_limit_exceeded": case "requests_rate_limited":
+            case "6004": case "rate_limit": case "rate_limit_error": case "rate_limit_exceeded": case "requests_rate_limited":
             case "quota_exceeded": case "insufficient_quota": case "credits_exhausted": case "14003":
                 return true;
             default: return false;

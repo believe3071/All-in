@@ -12,7 +12,7 @@ import java.util.function.LongConsumer;
 
 /** Client-visible evidence of a received rate rejection, never a guess from a broken socket. */
 final class CooldownFeedback {
-    static final long DEFAULT_MS = 60000L, MAX_MS = 21600000L;
+    static final long DEFAULT_MS = 60000L, MAX_MS = 21600000L, MAX_RESET_MS = 24L * 60L * 60L * 1000L;
     private static final Pattern RESET = Pattern.compile(
             "(?:您的使用量已超出频率限制[，,]\\s*将在\\s*"
                     + "|usage exceeds frequency limit,\\s*but don['’]t worry,\\s*your usage will reset at\\s+)"
@@ -63,13 +63,13 @@ final class CooldownFeedback {
             calendar.set(number(match, 1), number(match, 2) - 1, number(match, 3),
                     number(match, 4), number(match, 5), number(match, 6));
             long reset = calendar.getTimeInMillis() - sign * (hours * 60L + minutes) * 60000L;
-            return reset > now && reset - now <= MAX_MS ? reset : 0;
+            return reset > now && reset - now <= MAX_RESET_MS ? reset : 0;
         } catch (IllegalArgumentException invalid) { return 0; }
     }
     private static int number(Matcher match, int group) { return Integer.parseInt(match.group(group)); }
     static long waitMillis(String header, String errorBody, long remaining, long now) {
         long reset = upstreamResetAt(errorBody, now);
-        if (reset > 0) return Math.min(MAX_MS, Math.max(Math.max(0, remaining), reset - now));
+        if (reset > 0) return Math.max(Math.max(0, remaining), reset - now);
         return waitMillis(header, remaining, now);
     }
     static JSONObject body(String provider, String original, String header, long remaining, long now) {
