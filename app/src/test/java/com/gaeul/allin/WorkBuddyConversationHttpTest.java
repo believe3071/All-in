@@ -167,9 +167,10 @@ public final class WorkBuddyConversationHttpTest {
                 int want=all?(i==0?200:(i==1?401:429)):200;
                 check(r.status==want,variant+" turn "+i+" got "+r.status+" sends="+sends);
             }
-            String expected=twice?"AARBBB":all?"AAB":refreshOk?"AARRR":bound?"AABBB":"ABBB";
+            // 关闭 401 强制续期后，失效账号直接换号，不再触发刷新。
+            String expected=all?"AAB":bound?"AABBB":"ABBB";
             check(expected.equals(sends.toString()),variant+" expected "+expected+" got "+sends);
-            check(renew.get()==(all?2:variant.equals("sse")||variant.contains("html")?0:1),variant+" refresh count "+renew.get());
+            check(renew.get()==0,variant+" refresh count "+renew.get());
         }
     }
 

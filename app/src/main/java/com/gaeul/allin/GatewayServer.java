@@ -2641,6 +2641,8 @@ public class GatewayServer extends NanoHTTPD {
     private JSONObject ensureCoordinatedToken(String provider, JSONObject account, String failedAccess,
                                                ScheduledRefresh scheduled, WorkBuddyRenewalLog.Source source) throws Exception {
         final boolean isWorkBuddy = isWorkBuddyProvider(provider);
+        // WorkBuddy 401 后不强制续期：只保留满 24h 滚动续期与距到期 10 天的定时兜底。
+        final String forcedAccess = isWorkBuddy ? null : failedAccess;
         if (!"github-copilot".equals(provider) && !"antigravity".equals(provider) && !isWorkBuddy)
             throw new IllegalArgumentException("unsupported token provider");
         if (isWorkBuddy && !"oauth".equals(account.optString("type")))
@@ -2657,7 +2659,7 @@ public class GatewayServer extends NanoHTTPD {
         final File logConfig = journal==null ? null : configFile;
         class Trace {
             void add(WorkBuddyRenewalLog.Event event,JSONObject a,WorkBuddyAuth.Failure failure) {
-                if(logConfig!=null)WorkBuddyRenewalLog.add(logConfig,id,source,failedAccess!=null,workBuddyAheadMode[0],event,a,failure);
+                if(logConfig!=null)WorkBuddyRenewalLog.add(logConfig,id,source,forcedAccess!=null,workBuddyAheadMode[0],event,a,failure);
             }
         }
         final Trace trace=new Trace();
@@ -2674,7 +2676,7 @@ public class GatewayServer extends NanoHTTPD {
                 }
             }
         }
-        if (isWorkBuddy && failedAccess == null && !hasPendingRotation(provider, id)) {
+        if (isWorkBuddy && forcedAccess == null && !hasPendingRotation(provider, id)) {
             long now = System.currentTimeMillis();
             JSONObject live;
             synchronized (this) {
@@ -2975,9 +2977,9 @@ public class GatewayServer extends NanoHTTPD {
         };
         JSONObject result;
         try {
-            result = tokenCoordinator().ensure(provider, id, marginMs, failedAccess, store, refresh);
+            result = tokenCoordinator().ensure(provider, id, marginMs, forcedAccess, store, refresh);
         } catch (Exception failure) {
-            if (failedAccess == null && scheduled == null) {
+            if (forcedAccess == null && scheduled == null) {
                 long nowFail = System.currentTimeMillis();
                 JSONObject fallbackAccount;
                 synchronized (this) {
@@ -5976,14 +5978,7 @@ public class GatewayServer extends NanoHTTPD {
             if(!WorkBuddyAllowance.eligible(account)) throw new WorkBuddyAllowance.Failure("key_not_supported",false);
             JSONObject fresh=ensureFrom(provider,account,null,null,WorkBuddyRenewalLog.Source.BILLING), result;
             billingAdoptWorkBuddyRefresh(account,fresh);
-            try { result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider)))); }
-            catch(WorkBuddyAllowance.Failure refused) {
-                if(!refused.invalidToken || !"oauth".equals(fresh.optString("type")) || fresh.optString("refresh","").isEmpty())throw refused;
-                if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("interrupted");
-                fresh=ensureFrom(provider,fresh,storedAccess(fresh),null,WorkBuddyRenewalLog.Source.BILLING);
-                billingAdoptWorkBuddyRefresh(account,fresh);
-                result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider))));
-            }
+            result=WorkBuddyAllowance.fetch(provider,fresh,this::openBillingConnection,"pace".equals(AccountRoutingPolicy.mode(getProviderById(provider))));
             synchronized(this) {
                 JSONObject current=storedTokenAccount(configJson,provider,storedTokenIdentity(account));
                 if(current==null || !jsonEquivalent(current,fresh))throw new IOException("WorkBuddy account changed");
