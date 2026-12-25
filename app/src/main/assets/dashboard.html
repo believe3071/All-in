@@ -824,6 +824,7 @@
       font-size: 11.5px; line-height: 1.4; color: var(--text-muted); font-variant-numeric: tabular-nums;
     }
     .diag-meta-prov { font-weight: 620; color: var(--text); }
+    .diag-meta-acct { font-weight: 620; color: var(--text-muted); max-width: 13em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .diag-chip {
       display: inline-flex; align-items: center; gap: 3px; height: 21px; padding: 0 8px;
       border-radius: 999px; font-size: 10.5px; font-weight: 680;
@@ -10662,6 +10663,27 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       if (value.length <= 14) return value;
       return value.slice(0, 6) + '…' + value.slice(-4);
     }
+    // 请求诊断卡片上直接显示“用了哪个账号”：账号表里能查到名字就用名字，否则用脱敏的账号 ID。
+    function diagAccountLabel(s) {
+      const id = s && typeof s.accountId === 'string' ? s.accountId : '';
+      if (!id) return '';
+      let name = '';
+      try {
+        if (typeof appConfig !== 'undefined' && appConfig && Array.isArray(appConfig.providers)) {
+          for (const p of appConfig.providers) {
+            const accs = p && Array.isArray(p.accounts) ? p.accounts : [];
+            for (const a of accs) {
+              if (a && (a.id === id || a.accountId === id)) {
+                name = (typeof a.name === 'string' && a.name) ? a.name : (typeof a.email === 'string' ? a.email : '');
+                break;
+              }
+            }
+            if (name) break;
+          }
+        }
+      } catch (_) {}
+      return (name ? name + ' · ' : '') + diagnosticMaskAcct(id);
+    }
     let diagFilterMode = 'all';
     let diagProviderFilter = '';
     const diagPayloadStore = new Map();
@@ -10742,6 +10764,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       const seconds = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value + ' 秒' : '未提供或未记录';
 
       const provName = (typeof s.provider === 'string' && s.provider) ? s.provider : (typeof target.provider === 'string' ? target.provider : '');
+      const acctLabel = diagAccountLabel(s);
       const wbFailure = s.workBuddyFailure && typeof s.workBuddyFailure === 'object' ? s.workBuddyFailure : null;
       const phaseCode = (typeof s.failurePhase === 'string' && s.failurePhase) ? s.failurePhase : (wbFailure && typeof wbFailure.phase === 'string' ? wbFailure.phase : '');
       const trCode = (typeof s.transportKind === 'string' && s.transportKind) ? s.transportKind : (wbFailure && typeof wbFailure.cause === 'string' ? wbFailure.cause : '');
@@ -10775,6 +10798,7 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
       const wbHarness = d.workbuddyHarness && typeof d.workbuddyHarness === 'object' ? d.workbuddyHarness : null;
       const zGift = d.zcodeGift && typeof d.zcodeGift === 'object' ? d.zcodeGift : null;
       const adapterRows = (provName ? row('命中供应商', provName + (s.accountId ? ' · 账号 ' + diagnosticMaskAcct(s.accountId) : '')) : '')
+        + (s.channel ? row('Trae 通道', s.channel === 'v5' ? 'v5 · /api/agent/v5/generate' : s.channel === 'v3' ? 'v3 · llm_utils_chat' : String(s.channel)) : '')
         + (upCode ? row('上游错误码', upCode + (s.upstreamRetryAfter ? '（建议等待 ' + s.upstreamRetryAfter + '）' : '')) : '')
         + (reasonZh ? row('精确故障细因', reasonZh) : '')
         + (phaseCode || trCode ? row('阶段与传输根因', (phaseZh || '未记录') + ' / ' + (trZh || '未记录')) : '')
@@ -10845,8 +10869,10 @@ html[data-theme="dark"] .perm-scanning .perm-item::after {
         + '<span class="diag-head-right"><span class="diag-chip ' + headChipCls + '">' + esc(headChipText) + '</span>' + diagChevSvg() + '</span></div>'
         + '<div class="diag-row-meta">'
         + (provName ? '<span class="diag-meta-prov">' + esc(provName) + '</span>' : '')
+        + (acctLabel ? '<span class="diag-meta-acct" title="' + esc(s.accountId || '') + '">账号 ' + esc(acctLabel) + '</span>' : '')
+        + (s.channel ? '<span class="diag-chip is-link" title="Trae 内部通道">' + esc(s.channel === 'v5' ? 'v5 通道' : s.channel === 'v3' ? 'v3 通道' : String(s.channel)) + '</span>' : '')
         + (siblingCount > 1 ? '<span class="diag-chip is-link">同请求 ' + siblingCount + ' 跳</span>' : '')
-        + (provName || siblingCount > 1 ? '<span>·</span>' : '')
+        + (provName || acctLabel || siblingCount > 1 || s.channel ? '<span>·</span>' : '')
         + '<span>' + esc(tokens) + '</span><span>·</span><span>' + esc(diagnosticMillis(s.durationMs)) + '</span><span>·</span><span>' + esc(Number.isNaN(time.getTime()) ? '时间未知' : time.toLocaleTimeString()) + '</span></div>'
         + (failed && shortErrPreview ? '<div class="diag-err-preview">' + esc(shortErrPreview) + '</div>' : '')
         + '</summary>'
