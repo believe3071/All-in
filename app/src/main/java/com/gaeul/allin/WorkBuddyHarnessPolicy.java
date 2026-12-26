@@ -31,11 +31,12 @@ public final class WorkBuddyHarnessPolicy {
         s=replace(s,"(?i)Web GUI whose URL the runtime context names\\.\\s+When the user refers",
             "Web GUI whose URL the runtime context names. The interface, when the user refers");
         if(!said) {
-            Pattern name=Pattern.compile(BEFORE+"([Tt]he )?DeepSeek Harness"+AFTER);
-            Matcher m=name.matcher(s);StringBuffer out=new StringBuffer();
-            while(m.find())m.appendReplacement(out,Matcher.quoteReplacement((m.group(1)==null?"the ":m.group(1))+"agent harness"));
-            m.appendTail(out);s=out.toString();
-            s=replace(s,BEFORE+"DSH"+AFTER,"the agent harness");
+        Pattern name=Pattern.compile(BEFORE+"([Tt]he )?DeepSeek Harness"+AFTER);
+        Matcher m=name.matcher(s);StringBuffer out=new StringBuffer();
+        while(m.find())m.appendReplacement(out,Matcher.quoteReplacement((m.group(1)==null?"the ":m.group(1))+"agent harness"));
+        m.appendTail(out);s=out.toString();
+        s=replace(s,BEFORE+"dsh-go"+AFTER,"the client app");
+        s=replace(s,BEFORE+"DSH"+AFTER,"the agent harness");
         }
         return s;
     }
