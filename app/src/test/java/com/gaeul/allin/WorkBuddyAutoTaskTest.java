@@ -626,8 +626,8 @@ public class WorkBuddyAutoTaskTest {
         hdrClient.listTasks(acc, false);
         hdrClient.listTasks(acc, true);
         checkEq(2, conns.size(), "two list requests");
-        checkEq("5.13.2", conns.get(0).getRequestProperty("X-Client-Version"), "desktop X-Client-Version");
-        checkEq("macos", conns.get(0).getRequestProperty("X-Client-Platform"), "desktop X-Client-Platform");
+        checkEq("5.11.8", conns.get(0).getRequestProperty("X-Client-Version"), "desktop X-Client-Version");
+        checkEq("linux", conns.get(0).getRequestProperty("X-Client-Platform"), "desktop X-Client-Platform");
         checkEq("WorkBuddy", conns.get(0).getRequestProperty("X-Client-Product"), "desktop X-Client-Product");
         checkEq("miniprogram", conns.get(1).getRequestProperty("X-Client-Platform"), "mp X-Client-Platform");
         check(conns.get(1).getRequestProperty("X-Client-Version") == null && conns.get(1).getRequestProperty("X-Client-Product") == null,
