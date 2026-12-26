@@ -1071,9 +1071,22 @@ public class GatewayServer extends NanoHTTPD {
     private synchronized void publishConfig(JSONObject next, String miniMaxCheckinId) {
         if (accountGenerations != null) accountGenerations.observe(next, miniMaxCheckinId);
         if (catPawRelogin != null) catPawRelogin.observeConfig(next);
+        WorkBuddyPolicy.setCnLinuxIdentity(cnLinuxIdentityFromConfig(next));
         configJson = next;
         configRevision = (configRevision == null ? java.math.BigInteger.ZERO : configRevision).add(java.math.BigInteger.ONE);
         signalTokenMaintenance();
+    }
+    /** providers[workbuddy].clientPlatform="macos" 可关闭国内版 Linux 身份实验；缺省开启。 */
+    private static boolean cnLinuxIdentityFromConfig(JSONObject cfg) {
+        try {
+            JSONArray ps = cfg == null ? null : cfg.optJSONArray("providers");
+            for (int i = 0; ps != null && i < ps.length(); i++) {
+                JSONObject p = ps.optJSONObject(i);
+                if (p != null && "workbuddy".equals(p.optString("id", "")))
+                    return !"macos".equalsIgnoreCase(p.optString("clientPlatform", "").trim());
+            }
+        } catch (RuntimeException ignored) { }
+        return true;
     }
     private synchronized String configRevision() {
         if (configRevisionEpoch == null) configRevisionEpoch = java.util.UUID.randomUUID().toString();
@@ -20987,7 +21000,10 @@ public class GatewayServer extends NanoHTTPD {
             if ("loomy".equals(target.providerId)) {
                 targetUrl = "https://loomyad.xunfei.cn/api/v1/chat/completions";
             } else if ("workbuddy".equals(target.providerId)) {
-                targetUrl = "https://copilot.tencent.com/v2/chat/completions";
+                // 官方 Linux 客户端（5.11.8 / CLI 2.176.0）的 chat 主机是 www.workbuddy.cn；
+                // 国内版按 Linux 身份出站时与之一致（见 WorkBuddyPolicy.CN_LINUX_IDENTITY）。
+                targetUrl = "https://" + (WorkBuddyPolicy.CN_LINUX_IDENTITY
+                        ? WorkBuddyPolicy.CN_LINUX_HOST : "copilot.tencent.com") + "/v2/chat/completions";
                 payload.put("stream", true);            // 腾讯上游强制要求流式
             } else if ("workbuddy-ai".equals(target.providerId)) {
                 // 国际版是另一个 build、另一个域，聊天接口同形
