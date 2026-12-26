@@ -87,6 +87,30 @@ public final class WorkBuddyHarnessPolicy {
         String previous=o.getString("description"),next=text(previous,false);
         if(!next.equals(previous)){o.put("description",next);report.descriptions++;}
     }
+    /** DSH injects AGENTS.md and instruction refreshes as ordinary user-role messages; these
+     *  markers are the only way to tell them from the person's own typing. A user asking
+     *  "dsh 是什么" carries none of them and is left untouched. */
+    private static final String[] INSTRUCTION_MARKERS={
+        "Instructions from: ","Additional instructions from: ",
+        "The following workspace instructions may be relevant to your work.",
+        "This complete workspace instruction baseline replaces all earlier workspace instruction baselines.",
+        "This file changed after it was loaded. Use the following content instead of the previously loaded instructions from this file.",
+        "Workspace instructions were omitted or truncated to fit the configured byte budget."};
+    private static boolean instructionBlock(Object raw) {
+        if(raw instanceof String) {
+            String s=(String)raw;
+            for(String marker:INSTRUCTION_MARKERS)if(s.contains(marker))return true;
+            return false;
+        }
+        if(raw instanceof JSONArray) {
+            JSONArray parts=(JSONArray)raw;
+            for(int i=0;i<parts.length();i++) {
+                JSONObject p=parts.optJSONObject(i);
+                if(p!=null&&p.opt("text") instanceof String&&instructionBlock(p.opt("text")))return true;
+            }
+        }
+        return false;
+    }
     /** Mutates a caller-owned deep copy only. */
     public static Report apply(JSONObject chat) {
         Report report=new Report();JSONArray messages=chat.optJSONArray("messages");
@@ -95,7 +119,9 @@ public final class WorkBuddyHarnessPolicy {
             String role=m.optString("role");
             if(!"system".equals(role)&&!"developer".equals(role)&&!"user".equals(role)&&!"assistant".equals(role))continue;
             if(m.has("signature"))continue;
-            if(m.has("content"))m.put("content",content(m.opt("content"),!"system".equals(role)&&!"developer".equals(role),report));
+            boolean instruction="system".equals(role)||"developer".equals(role)
+                    ||("user".equals(role)&&instructionBlock(m.opt("content")));
+            if(m.has("content"))m.put("content",content(m.opt("content"),!instruction,report));
         }
         if(chat.has("system"))chat.put("system",content(chat.opt("system"),false,report));
         for(String key:new String[]{"tools","functions"}) {
