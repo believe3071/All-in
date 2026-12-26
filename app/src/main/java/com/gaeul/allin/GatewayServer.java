@@ -9458,6 +9458,16 @@ public class GatewayServer extends NanoHTTPD {
                 return jsonResponse(ret);
             }
 
+            if ("/api/privacy/capture".equals(uri)) {
+                JSONObject req = ("POST".equalsIgnoreCase(method) && rawBody != null && !rawBody.isEmpty())
+                        ? new JSONObject(rawBody) : new JSONObject();
+                synchronized (workbuddyCaptureLock) {
+                    if (req.has("enabled")) workbuddyCaptureEnabled = req.optBoolean("enabled", false);
+                    if (!workbuddyCaptureEnabled || req.optBoolean("clear", false)) workbuddyCaptures.clear();
+                }
+                return jsonResponse(workbuddyCaptureSnapshot());
+            }
+
             if ("/api/privacy".equals(uri)) {
                 if ("POST".equalsIgnoreCase(method)) {
                     JSONObject req = (rawBody == null || rawBody.isEmpty())
@@ -21196,7 +21206,7 @@ public class GatewayServer extends NanoHTTPD {
                     conn.setReadTimeout((int)Math.max(1,Math.min(conn.getReadTimeout(),request.remainingMillis())));
                 }
                 if(request!=null) request.onClose(outboundTicket::close);
-                outboundTicket.markSent(); out.sent=true; if(U_ROW.get()!=null) U_ROW.get().outboundAt=System.currentTimeMillis(); RequestDiagnostics.handoff(U_ROW.get());
+                outboundTicket.markSent(); out.sent=true; if(U_ROW.get()!=null) U_ROW.get().outboundAt=System.currentTimeMillis(); RequestDiagnostics.handoff(U_ROW.get()); if(isWorkBuddy)recordWorkBuddyCapture(target,conn,payload);
             }
             workBuddyPhase = Phase.OPEN_REQUEST_STREAM;
             if (isCline) capInferenceTimeouts(conn, request);
@@ -26022,6 +26032,54 @@ public class GatewayServer extends NanoHTTPD {
     private RouteTarget pickCandidate(String model, List<RouteTarget> list) {
         if (list != null && !list.isEmpty()) return list.get(0);
         return null;
+    }
+
+    private static final Object workbuddyCaptureLock = new Object();
+    private static volatile boolean workbuddyCaptureEnabled = false;
+    private static final java.util.ArrayList<JSONObject> workbuddyCaptures = new java.util.ArrayList<>();
+
+    private static void recordWorkBuddyCapture(RouteTarget target, HttpURLConnection conn, JSONObject payload) {
+        if (!workbuddyCaptureEnabled || target == null) return;
+        try {
+            JSONObject headers = new JSONObject();
+            for (java.util.Map.Entry<String, java.util.List<String>> e : conn.getRequestProperties().entrySet()) {
+                if (e.getKey() == null) continue;
+                String low = e.getKey().toLowerCase(java.util.Locale.ROOT);
+                if (low.contains("authorization") || low.contains("api-key") || low.contains("cookie")
+                        || low.equals("x-refresh-token") || low.equals("x-device-token")) {
+                    headers.put(e.getKey(), "***REDACTED***");
+                } else {
+                    headers.put(e.getKey(), e.getValue() == null ? "" : String.join(",", e.getValue()));
+                }
+            }
+            String body = payload == null ? "" : payload.toString();
+            boolean truncated = body.length() > 1500000;
+            if (truncated) body = body.substring(0, 1500000);
+            JSONObject row = new JSONObject()
+                    .put("time", new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.ROOT).format(new java.util.Date()))
+                    .put("provider", target.providerId)
+                    .put("model", target.upstreamModel)
+                    .put("account", target.account == null ? "" : target.account.optString("id", "").substring(0, Math.min(14, target.account.optString("id", "").length())))
+                    .put("url", conn.getURL() == null ? "" : conn.getURL().toString())
+                    .put("truncated", truncated)
+                    .put("bodyLength", payload == null ? 0 : payload.toString().length())
+                    .put("headers", headers)
+                    .put("body", body);
+            synchronized (workbuddyCaptureLock) {
+                if (!workbuddyCaptureEnabled) return;
+                workbuddyCaptures.add(row);
+                while (workbuddyCaptures.size() > 5) workbuddyCaptures.remove(0);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private static JSONObject workbuddyCaptureSnapshot() {
+        JSONArray items = new JSONArray();
+        synchronized (workbuddyCaptureLock) {
+            for (int i = workbuddyCaptures.size() - 1; i >= 0; i--) items.put(workbuddyCaptures.get(i));
+            return new JSONObject().put("ok", true).put("enabled", workbuddyCaptureEnabled)
+                    .put("count", workbuddyCaptures.size()).put("items", items);
+        }
     }
 
     private Response jsonResponse(JSONObject obj) {
