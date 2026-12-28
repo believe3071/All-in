@@ -42,8 +42,7 @@ final class WorkBuddyQuotaCooldown {
     }
 
     private static String code(JSONObject body) {
-        JSONObject error = body.optJSONObject("error");
-        return error == null ? body.optString("code", "") : error.optString("code", body.optString("code", ""));
+        return WorkBuddyFailure.errorCode(body);
     }
 
     synchronized long active(String key, long now) {

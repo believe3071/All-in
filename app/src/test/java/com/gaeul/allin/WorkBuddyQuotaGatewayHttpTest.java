@@ -88,6 +88,12 @@ public final class WorkBuddyQuotaGatewayHttpTest {
         String offset = en.replace(date(reset, "GMT+08:00") + " UTC+8", date(reset, "GMT-05:30") + " GMT-05:30");
         expect(WorkBuddyQuotaCooldown.resetAt(429, new JSONObject().put("msg", offset).toString(), now) == reset, "signed non-hour offset");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn, "14018"), now) == 0, "explicit credits rejection wins over conflicting text");
+        String nestedCredits = "{\"error\":{\"data\":{\"msg\":\"额度已用尽\",\"code\":14018,\"requestId\":\"r1\"},\"request_id\":\"r1\"}}";
+        expect(WorkBuddyQuotaCooldown.creditExhausted(nestedCredits), "nested error.data.code numeric 14018 recognized as creditExhausted");
+        JSONObject conflictingNested = new JSONObject(nestedCredits);
+        conflictingNested.getJSONObject("error").put("data", new JSONObject().put("code", 14018).put("msg", cn));
+        expect(WorkBuddyQuotaCooldown.resetAt(429, conflictingNested.toString(), now) == 0,
+                "nested 14018 beats conflicting reset window text");
         expect(WorkBuddyQuotaCooldown.resetAt(403, error(cn, "quota_exceeded"), now) == 0, "429 evidence required");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn.replace(" UTC+8", ""), "quota_exceeded"), now) == 0, "offset required");
         expect(WorkBuddyQuotaCooldown.resetAt(429, error(cn.replace("UTC+8", "UTC+08:99"), "quota_exceeded"), now) == 0, "invalid offset");
@@ -108,7 +114,40 @@ public final class WorkBuddyQuotaGatewayHttpTest {
     public static void main(String[] args) throws Exception {
         parserAndExpiry();
         genericRateLimitSwitching();
+        priorityCreditExhaustionSwitching();
         System.out.println("WorkBuddyQuotaGatewayHttpTest PASS (reset parser + unified 429 failover)");
+    }
+
+    private static void priorityCreditExhaustionSwitching() throws Exception {
+        String nested14018 = "{\"error\":{\"data\":{\"msg\":\"额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage \","
+                + "\"code\":14018,\"requestId\":\"95609ab2caeb481c9ebae63630b01d16\"},\"request_id\":\"95609ab2caeb481c9ebae63630b01d16\"}}";
+        JSONObject cfg = setup("workbuddy", true);
+        JSONObject provider = cfg.getJSONArray("providers").getJSONObject(0);
+        provider.put("accountRouting", "priority");
+        // accounts[0]=A 设为 prio2，accounts[1]=B 设为 prio1：验证先撞 B（优先级最高）再自动切 A，且后续不回头撞 B。
+        provider.getJSONArray("accounts").getJSONObject(0).put("priority", 2);
+        provider.getJSONArray("accounts").getJSONObject(1).put("priority", 1);
+        cfg.getJSONObject("failover").put("enabled", true).put("maxTargets", 9);
+        try (MockUpstream upstream = new MockUpstream((req, n) -> {
+            if ("Bearer ck_fixture_quota_B".equals(bearer(req))) return rejected(nested14018);
+            return answer();
+        }); GatewayHarness gateway = new GatewayHarness(cfg, upstream)) {
+            Result first = post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, true), null);
+            expect(first.status == 200 && first.body.contains("quota fixture answer"),
+                    "priority-1 nested 14018 fails over to next priority account: " + first.status + " " + first.body);
+            expect(upstream.requests.size() == 2, "one send to prio1 then one to prio2, no terminal 429");
+            expect("Bearer ck_fixture_quota_B".equals(bearer(upstream.requests.get(0)))
+                    && "Bearer ck_fixture_quota_A".equals(bearer(upstream.requests.get(1))), "prio1 tried then prio2");
+            for (int turn = 0; turn < 2; turn++) {
+                Result next = post(gateway.port(), CHAT, input("workbuddy/" + MODEL, CHAT, false), null);
+                expect(next.status == 200, "subsequent request succeeds on priority-2 account");
+            }
+            expect(upstream.requests.size() == 4, "subsequent requests skip credit-exhausted prio1 account");
+            Result otherModel = post(gateway.port(), CHAT, input("workbuddy/" + OTHER, CHAT, false), null);
+            expect(otherModel.status == 200 && upstream.requests.size() == 5
+                    && "Bearer ck_fixture_quota_A".equals(bearer(upstream.requests.get(4))),
+                    "credit-exhausted account hold applies across models without hitting prio1 again");
+        }
     }
 
     private static void genericRateLimitSwitching() throws Exception {

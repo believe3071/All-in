@@ -112,7 +112,9 @@ public final class WorkBuddyConversationHttpTest {
             withoutIdentity(model, 401, "", false, false, 8);
             withoutIdentity(model, 401, "", false, true, 1);
             withoutIdentity(model, 402, "{\"code\":14018,\"msg\":\"credits exhausted\"}", true, true, 8);
-            withoutIdentity(model, 429, "{\"error\":{\"message\":\"ambiguous refusal\"}}", false, true, 8);
+            withoutIdentity(model, 429, "{\"error\":{\"data\":{\"msg\":\"额度已用尽，请访问以下链接，购买加量包以获取更多额度：https://www.codebuddy.cn/profile/usage \",\"code\":14018,\"requestId\":\"95609ab2\"},\"request_id\":\"95609ab2\"}}", true, true, 8);
+            withoutIdentity(model, 429, "{\"error\":{\"data\":{\"code\":6004,\"msg\":\"限流\"}}}", true, true, 8);
+            withoutIdentity(model, 429, "{\"error\":{\"message\":\"ambiguous refusal\"}}", true, true, 8);
             withoutIdentity(model, 500, standard, false, true, 8);
             withoutIdentity(model, 429, standard, false, false, 8);
             withoutIdentity(model, 429, standard, false, true, 1);

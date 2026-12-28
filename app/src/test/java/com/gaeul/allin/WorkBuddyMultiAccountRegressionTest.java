@@ -392,7 +392,11 @@ public final class WorkBuddyMultiAccountRegressionTest {
             check(VendorPolicyGatewayHttpTest.post(gateway,"/v1/chat/completions",VendorPolicyGatewayHttpTest.body("workbuddy/model",false)).status==200 && upstream.requests.size()==3,"Quota cooldown does not block the healthy account");
         }
         try(VendorPolicyGatewayHttpTest.Upstream upstream=new VendorPolicyGatewayHttpTest.Upstream((r,n)->new VendorPolicyGatewayHttpTest.Reply(429,"application/json","{\"error\":{\"message\":\"quota\"}}"));VendorPolicyGatewayHttpTest.Gateway gateway=new VendorPolicyGatewayHttpTest.Gateway(new JSONObject(cfg.toString()),upstream,false)) {
-            check(VendorPolicyGatewayHttpTest.post(gateway,"/v1/chat/completions",VendorPolicyGatewayHttpTest.body("workbuddy/model",false)).status==429 && upstream.requests.size()==1,"Ambiguous 429 without a structured rejection is not replayed on another account");
+            VendorPolicyGatewayHttpTest.Result r429=VendorPolicyGatewayHttpTest.post(gateway,"/v1/chat/completions",VendorPolicyGatewayHttpTest.body("workbuddy/model",false));
+            check(r429.status==429 && upstream.requests.size()>=2
+                    && "Bearer fixture-A".equals(upstream.requests.get(0).headers.get("Authorization"))
+                    && "Bearer fixture-B".equals(upstream.requests.get(1).headers.get("Authorization")),
+                    "429 switches to next priority account even with generic message; status="+r429.status+" sends="+upstream.requests.size());
         }
         JSONObject nativeProvider=provider("workbuddy",new JSONArray().put(enterprise),"claude-opus-5.5");
         try(VendorPolicyGatewayHttpTest.Upstream upstream=new VendorPolicyGatewayHttpTest.Upstream((r,n)->new VendorPolicyGatewayHttpTest.Reply(200,"text/event-stream",WorkBuddyNativeGatewayHttpTest.BASE));VendorPolicyGatewayHttpTest.Gateway gateway=new VendorPolicyGatewayHttpTest.Gateway(VendorPolicyGatewayHttpTest.config(nativeProvider),upstream,false)) {

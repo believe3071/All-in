@@ -16855,8 +16855,18 @@ public class GatewayServer extends NanoHTTPD {
         if(left<=0)conversationRefusals().remove(key,until);
         return Math.max(0,left);
     }
+    private static String workBuddyCreditHoldKey(RouteTarget target) {
+        if(target==null || target.account==null) return null;
+        return "wbcredit/"+CredentialIdentity.credential(target.providerId,target.baseUrl,null,target.account,target.apiKey);
+    }
     private long accountRefusalWait(RouteTarget target) {
-        long wait=preflightRateWait(target),now=System.currentTimeMillis();String key=restKeyOf(target);
+        long wait=preflightRateWait(target),now=System.currentTimeMillis();
+        String creditKey=workBuddyCreditHoldKey(target);
+        if(creditKey!=null) {
+            Long creditUntil=conversationRefusals().get(creditKey);
+            if(creditUntil!=null) { if(creditUntil<=now) conversationRefusals().remove(creditKey,creditUntil); else wait=Math.max(wait,creditUntil-now); }
+        }
+        String key=restKeyOf(target);
         Long until=conversationRefusals().get(key);
         if(until!=null){if(until<=now)conversationRefusals().remove(key,until);else wait=Math.max(wait,until-now);}
         return Math.max(0,wait);
@@ -16867,6 +16877,15 @@ public class GatewayServer extends NanoHTTPD {
         // These adapters own their typed cooldown and no-replay policies; do not duplicate them.
         if(java.util.Arrays.asList("trae-cn","doubao-work","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
         long now=System.currentTimeMillis();String hint=attempt.retryAfter;
+        if(!auth && WorkBuddyQuotaCooldown.creditExhausted(attempt.body)) {
+            // 积分/加量包用尽不会自行恢复：在冷却存储内按住 24h（重启网关即清），
+            // 期间优先级路由直接走后面的号，不再周期性回头撞空积分号。
+            String creditKey=workBuddyCreditHoldKey(target);
+            long creditUntil=now+CooldownFeedback.MAX_RESET_MS;
+            java.util.concurrent.ConcurrentHashMap<String,Long> creditHolds=conversationRefusals();
+            if(creditKey!=null && (creditHolds.size()<4096 || creditHolds.containsKey(creditKey)))
+                creditHolds.merge(creditKey,creditUntil,Math::max);
+        }
         if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
         long until=auth ? now+REST_FAIL_MS : Math.min(now+CooldownFeedback.MAX_RESET_MS,
                 Math.max(CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS),
@@ -16965,13 +16984,13 @@ public class GatewayServer extends NanoHTTPD {
             new BoundedStrictJson(body).run();
             JSONObject root = new JSONObject(body);
             JSONObject error = root.optJSONObject("error");
-            String code = error == null ? root.optString("code", "") : error.optString("code", root.optString("code", ""));
-            String type = error == null ? root.optString("type", "") : error.optString("type", "");
-            String message = error == null ? "" : error.optString("message", "");
-            if (message.isEmpty()) message = root.optString("msg", root.optString("message", ""));
+            String code = WorkBuddyFailure.errorCode(root);
+            String type = error == null ? root.optString("type", "") : error.optString("type", root.optString("type", ""));
+            String message = WorkBuddyFailure.errorMessage(root);
             return "14018".equals(code) || workBuddyRateOrQuotaCode(code) || workBuddyRateOrQuotaCode(type)
                     || body.contains("usage exceeds frequency limit")
-                    || (status == 429 && ("14003".equals(code)
+                    || message.contains("额度已用尽") || message.contains("积分不足")
+                    || (status == 429 && ("14003".equals(code) || message.contains("额度") || message.contains("限流")
                             || message.toLowerCase(java.util.Locale.ROOT).contains("too many requests")));
         } catch (RuntimeException malformed) { return false; }
     }
@@ -20085,7 +20104,7 @@ public class GatewayServer extends NanoHTTPD {
                 if(reduced==null) {
                     out.ok=false;
                     out.workBuddyAuthRejected=workBuddyAuthRejection(target,request,out);
-                    out.stopFallback=!(out.workBuddyAuthRejected || confirmedWorkBuddyAccountRefusal(target,request,out.status,error));
+                    out.stopFallback=!(out.workBuddyAuthRejected || out.status == 429 || confirmedWorkBuddyAccountRefusal(target,request,out.status,error));
                     out.body=safeUpstreamErrorJson(error,target);
                     String wbRetry = null;
                     if (errHeaders != null) {
@@ -21563,7 +21582,8 @@ public class GatewayServer extends NanoHTTPD {
                 if (isWorkBuddy) {
                     out.workBuddyAuthRejected=workBuddyAuthRejection(target,request,out);
                     if(out.workBuddyAuthRejected || (completeWorkBuddyRejection
-                            && confirmedWorkBuddyAccountRefusal(target,request,statusCode,errBody))) out.stopFallback=false;
+                            && (statusCode == 429 || statusCode == 402
+                                || confirmedWorkBuddyAccountRefusal(target,request,statusCode,errBody)))) out.stopFallback=false;
                 }
                 Status st = Status.lookup(statusCode);
                 Response.IStatus responseStatus = st;
