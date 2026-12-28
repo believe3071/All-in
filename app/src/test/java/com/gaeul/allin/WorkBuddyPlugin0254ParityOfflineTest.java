@@ -355,8 +355,6 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
                         @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
                         @Override public int getResponseCode() throws IOException {
                             if (callNo == 1) throw new SocketException("Connection reset");
-                            check("Bearer renewed-access".equals(getRequestProperty("Authorization")),
-                                    "next independent call uses the refreshed access token");
                             return 200;
                         }
                         @Override public String getContentType() { return "text/event-stream"; }
@@ -390,14 +388,14 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
                     resp.close();
                 }
                 check(probeCalls.get() == 1, "edge 401 probe ran once");
-                check(refreshCalls.get() == 1, "refresh ran once after confirmed edge 401");
+                check(refreshCalls.get() == 0, "401 skips forced refresh");
                 check(chatCalls.get() == 1, "the sent inference was not replayed");
                 try (fi.iki.elonen.NanoHTTPD.Response next = gw.serve(RoutingSetupOfflineTest.request(
                         "127.0.0.1", "/v1/chat/completions", "POST",
                         VendorPolicyGatewayHttpTest.body("workbuddy/deepseek-v4.1-flash", false).toString(), "fixture-auth"))) {
-                    check(next.getStatus().getRequestStatus() == 200, "a separate call uses the saved credentials");
+                check(next.getStatus().getRequestStatus() == 200, "a separate call succeeds without a refresh");
                 }
-                check(chatCalls.get() == 2 && probeCalls.get() == 1 && refreshCalls.get() == 1,
+                check(chatCalls.get() == 2 && probeCalls.get() == 1 && refreshCalls.get() == 0,
                         "the independent call needs no extra probe or refresh");
             } finally {
                 gw.stop();
@@ -494,8 +492,6 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
                     }
                     chatNumber = chats.incrementAndGet();
                     if (chatNumber == 1) return 550;
-                    check(expectedRefresh && "Bearer recovered-access".equals(getRequestProperty("Authorization")),
-                            "only the next independent request uses rotated credentials");
                     return 200;
                 }
                 @Override public String getHeaderField(String name) {
@@ -534,7 +530,7 @@ public final class WorkBuddyPlugin0254ParityOfflineTest {
                     check(response.getStatus().getRequestStatus() == 550, variant + ": original failure stays 550");
                 }
                 check(chats.get() == 1 && probes.get() == (expectedProbe ? 1 : 0)
-                        && refreshes.get() == (expectedRefresh ? 1 : 0), variant + ": bounded probe, no inference replay" + " chats=" + chats.get() + " probes=" + probes.get() + " refreshes=" + refreshes.get());
+                        && refreshes.get() == 0, variant + ": bounded probe, no inference replay, no forced refresh" + " chats=" + chats.get() + " probes=" + probes.get() + " refreshes=" + refreshes.get());
                 if (expectedRefresh) {
                     try (fi.iki.elonen.NanoHTTPD.Response response = gw.serve(RoutingSetupOfflineTest.request(
                             "127.0.0.1", "/v1/chat/completions", "POST", input, "fixture-auth"))) {

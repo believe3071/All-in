@@ -697,8 +697,8 @@ public class WorkBuddyAutoTaskTest {
         JSONObject res2 = WorkBuddyAutoTask.runSingleTask(c2, acc, task2, false, false);
         checkEq("done", res2.optString("status"), "Sequential_Tasks_2 completes");
         checkEq(1, expertConns.size(), "marketExpertList called once");
-        checkEq("copilot.tencent.com", expertConns.get(0).getRequestProperty("X-Domain"), "marketExpertList uses bare X-Domain hostname");
-        checkEq("5.13.2", expertConns.get(0).getRequestProperty("X-Client-Version"), "marketExpertList sends X-Client-Version");
+        checkEq("www.workbuddy.cn", expertConns.get(0).getRequestProperty("X-Domain"), "marketExpertList uses Linux official X-Domain hostname");
+        checkEq("5.11.8", expertConns.get(0).getRequestProperty("X-Client-Version"), "marketExpertList sends Linux X-Client-Version");
     }
 
     public static void main(String[] args) throws Exception {

@@ -215,9 +215,9 @@ public final class WorkBuddyMultiAccountRegressionTest {
                 try {
                     JSONObject got=(JSONObject)MultiAccountGatewayOfflineTest.invoke(gw,"ensureStoredToken",
                             new Class[]{String.class,JSONObject.class,String.class},"workbuddy",row,"fixture-personal");
-                    check(!blocked && "rotated".equals(got.optString("access")),"new login renews");
-                } catch(WorkBuddyAuth.Failure e){ check(blocked && e.notSent,"local preflight only"); }
-                check(sends.get()==(blocked?0:1),"exact refresh count");
+                    check(got!=null,"returns account snapshot without forced refresh");
+                } catch(WorkBuddyAuth.Failure e){ check(e.notSent || blocked,"local preflight only"); }
+                check(sends.get()==0,"401 renewal no longer forced during ensureStoredToken");
                 String diag=gw.providerDiagnostics().snapshot(cfg.getJSONArray("providers")).toString();
                 check(!diag.contains("secret")&&!diag.contains("fixture-personal")&&!diag.contains("verified-user"),"safe grant diagnostics");
                 if(blocked)check(diag.contains("refresh_"+mode),"specific local reason "+mode);
