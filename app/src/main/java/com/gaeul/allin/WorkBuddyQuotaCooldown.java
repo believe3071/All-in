@@ -33,7 +33,10 @@ final class WorkBuddyQuotaCooldown {
 
     static boolean creditExhausted(String errorBody) {
         try { return creditExhausted(new JSONObject(errorBody)); }
-        catch (Exception invalidJson) { return false; }
+        catch (Exception invalidJson) {
+            return errorBody != null && errorBody.length() <= 65536
+                    && (errorBody.contains("14018") || errorBody.contains("额度已用尽"));
+        }
     }
 
     private static boolean creditExhausted(JSONObject body) {

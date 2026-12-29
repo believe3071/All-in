@@ -16992,7 +16992,11 @@ public class GatewayServer extends NanoHTTPD {
                     || message.contains("额度已用尽") || message.contains("积分不足")
                     || (status == 429 && ("14003".equals(code) || message.contains("额度") || message.contains("限流")
                             || message.toLowerCase(java.util.Locale.ROOT).contains("too many requests")));
-        } catch (RuntimeException malformed) { return false; }
+        } catch (RuntimeException malformed) {
+            String lower = body.toLowerCase(java.util.Locale.ROOT);
+            return body.contains("14018") || body.contains("[14003]")
+                    || (status == 429 && lower.contains("too many requests"));
+        }
     }
 
     private static boolean workBuddyRateOrQuotaCode(String code) {
@@ -17009,6 +17013,22 @@ public class GatewayServer extends NanoHTTPD {
         if(attempt.zcodePatUnavailable) return !attempt.sent;
         if(attempt.localRejection && !"Account is in rate-limit cooldown".equals(attempt.body))return false;
         return attempt.status==429 || attempt.status==402 || attempt.status==401;
+    }
+    /**
+     * Provider-agnostic failover for definite rejections that leave no replay ambiguity.
+     * Applies to every non-commercial provider regardless of adapter stopFallback flags or
+     * non-JSON error envelopes, but never after downstream model business bytes were sent.
+     */
+    private static boolean universalSwitchAllowed(RequestContext request, Attempt attempt, boolean hasRemaining) {
+        if(!hasRemaining || attempt==null || attempt.ok) return false;
+        if(attempt.zcodeModelQuota || attempt.doubaoQuotaExhausted || attempt.redirected || attempt.protocolFailure) return false;
+        if(attempt.body != null && attempt.body.contains("\"raccoon_restricted\"")) return false;
+        if(request != null && !request.mayContinueAfterRejection()) return false;
+        String lower = attempt.body == null ? "" : attempt.body.toLowerCase(java.util.Locale.ROOT);
+        if(overflowed(attempt.status, lower)) return false;
+        if(!attempt.sent || attempt.preSendTransport || attempt.localRejection) return true;
+        return attempt.status==401 || attempt.status==402 || attempt.status==403
+                || attempt.status==408 || attempt.status==429;
     }
     private static SessionAffinity.Target affinityTarget(RouteTarget t, CommercialKeyPool.Credential c) {
         if(t==null || c==null || t.providerId==null || t.baseUrl==null || t.upstreamModel==null) return null;
@@ -17669,8 +17689,15 @@ public class GatewayServer extends NanoHTTPD {
         List<RouteTarget> roundCandidates=candidates;
         boolean enabled = config.optBoolean("enabled", true);
         int maxTargets = enabled ? Math.max(1, Math.min(100, config.optInt("maxTargets", 9))) : 1;
-        int maxAttempts = enabled ? Math.max(1, Math.min(64, config.optInt("maxAttempts", 8))) : 1;
-        long duration = RequestTiming.attemptMillis(config);
+        // Explicit attempt budgets keep their strict contract. By default, allow every
+        // configured candidate a turn bounded by the overall request lifetime instead of
+        // letting a slow first failure consume the 60s candidate-launch window.
+        boolean explicitMaxAttempts = config.has("maxAttempts");
+        boolean explicitAttemptBudget = config.has("attemptBudgetMs");
+        int maxAttempts = !enabled ? 1 : (explicitMaxAttempts
+                ? Math.max(1, Math.min(64, config.optInt("maxAttempts", 8)))
+                : Math.min(64, Math.max(maxTargets, roundCandidates == null ? 1 : roundCandidates.size())));
+        long duration = explicitAttemptBudget ? RequestTiming.attemptMillis(config) : RequestTiming.requestMillis(config);
         CommercialKeyPool.Budget budget = CommercialKeyPool.Budget.deferred(() -> System.nanoTime()/1000000L, maxAttempts, duration);
         CommercialKeyPool pool = commercialPool();
         LogicalRequest logical = new LogicalRequest();
@@ -18084,6 +18111,11 @@ public class GatewayServer extends NanoHTTPD {
                         }
                         return last.response;
                     }
+                    boolean sameProviderLeft = false;
+                    for (RouteTarget cand : remaining) {
+                        if (cand != null && target != null && java.util.Objects.equals(cand.providerId, target.providerId)) { sameProviderLeft = true; break; }
+                    }
+                    boolean universalSwitch = enabled && !commercial && universalSwitchAllowed(request, last, sameProviderLeft);
                     // Queue acknowledgements and uncertain special-adapter execution are terminal.
                     // Return before affinity invalidation, cooldowns, or another account/target.
                     if(last.stopFallback) {
@@ -18092,10 +18124,12 @@ public class GatewayServer extends NanoHTTPD {
                                     last.status <= 0 ? MiniMaxLifecycle.Outcome.UNKNOWN : MiniMaxLifecycle.Outcome.REJECTED,
                                     last.redirected ? 0L : REST_FAIL_MS);
                         }
-                        terminalStatus=last.status>0?last.status:502; terminalError=last.body;
-                        return last.response;
+                        if (!universalSwitch) {
+                            terminalStatus=last.status>0?last.status:502; terminalError=last.body;
+                            return last.response;
+                        }
                     }
-                    if(boundAccount && !accountSwitchAllowed(last)) return last.response;
+                    if(boundAccount && !accountSwitchAllowed(last) && !universalSwitch) return last.response;
                     if(preferred!=null) {
                         affinity().invalidate(affinityKey,preferred); preferred=null;
                         if(request!=null && request.accountConversation) {
@@ -18106,9 +18140,9 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     terminalStatus = last.status > 0 ? last.status : 502;
                     terminalError = last.body == null ? "upstream failed" : last.body;
-                    if (!enabled || (last.localRejection && !last.zcodePlanDenied && !last.zcodePatUnavailable && !((workBuddyPoolAccount(target) || (request!=null && request.accountConversation)) && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
+                    if (!enabled || (!universalSwitch && last.localRejection && !last.zcodePlanDenied && !last.zcodePatUnavailable && !((workBuddyPoolAccount(target) || (request!=null && request.accountConversation)) && accountSwitchAllowed(last))) || last.protocolFailure) return last.response;
                     if(last.safeZcodeRejection) break;
-                    if("raccoon".equals(target.providerId) && last.sent) {
+                    if(!universalSwitch && "raccoon".equals(target.providerId) && last.sent) {
                         if(last.status<=0 || last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION)
                             return last.response;
                         if(last.status==401 || last.status>=300 && last.status<400) return last.response;
@@ -18156,17 +18190,19 @@ public class GatewayServer extends NanoHTTPD {
                         if (!decision.routeFallback && !safeRejection) return last.response;
                         break;
                     }
-                    if ("zcode".equals(target.providerId) && last.sent && !last.preSendTransport && last.status!=401 && last.status!=429 && last.status!=403) return last.response;
-                    if ("trae-cn".equals(target.providerId) && last.sent && !last.switchAccount) return last.response;
-                    if ("minimax".equals(target.protocol) && last.sent) {
-                        if(target.miniLease!=null) minimaxLifecycle().finish(target.miniLease,
-                                last.status<=0?MiniMaxLifecycle.Outcome.UNKNOWN:MiniMaxLifecycle.Outcome.REJECTED,REST_FAIL_MS);
-                        return last.response;
+                    if (!universalSwitch) {
+                        if ("zcode".equals(target.providerId) && last.sent && !last.preSendTransport && last.status!=401 && last.status!=429 && last.status!=403) return last.response;
+                        if ("trae-cn".equals(target.providerId) && last.sent && !last.switchAccount) return last.response;
+                        if ("minimax".equals(target.protocol) && last.sent) {
+                            if(target.miniLease!=null) minimaxLifecycle().finish(target.miniLease,
+                                    last.status<=0?MiniMaxLifecycle.Outcome.UNKNOWN:MiniMaxLifecycle.Outcome.REJECTED,REST_FAIL_MS);
+                            return last.response;
+                        }
+                        if (last.status<=0 && last.sent && !last.preSendTransport) return last.response;
+                        if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION) return last.response;
+                        if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.PROXY && !proxyOrTlsCorruption && !preSendTransport) return last.response;
+                        if (!retryable(last.status, last.body)) return last.response;
                     }
-                    if (last.status<=0 && last.sent && !last.preSendTransport) return last.response;
-                    if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.UNKNOWN_EXECUTION) return last.response;
-                    if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.PROXY && !proxyOrTlsCorruption && !preSendTransport) return last.response;
-                    if (!retryable(last.status, last.body)) return last.response;
                     if (!last.workBuddyAuthRejected && !skipBare429Cooldown && !preSendTransport && !proxyOrTlsCorruption) rest(target, last.status);
                     if ((preSendTransport || proxyOrTlsCorruption) && target.account != null) {
                         // 订阅账号在发包前即连接/TLS 失败属于通路故障而非账号本身问题：
