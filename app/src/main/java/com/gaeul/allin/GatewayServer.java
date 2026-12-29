@@ -16856,44 +16856,103 @@ public class GatewayServer extends NanoHTTPD {
         return Math.max(0,left);
     }
     private static String workBuddyCreditHoldKey(RouteTarget target) {
+        return accountCreditHoldKey(target);
+    }
+    /** 账号级额度/积分耗尽保持（24h，不随模型变化）。 */
+    private static String accountCreditHoldKey(RouteTarget target) {
         if(target==null || target.account==null) return null;
-        return "wbcredit/"+CredentialIdentity.credential(target.providerId,target.baseUrl,null,target.account,target.apiKey);
+        return "acctcredit/"+CredentialIdentity.credential(target.providerId,target.baseUrl,null,target.account,target.apiKey);
+    }
+    /** 账号级登录态失效保持（不随模型变化）。 */
+    private static String accountAuthHoldKey(RouteTarget target) {
+        if(target==null || target.account==null) return null;
+        return "acctauth/"+CredentialIdentity.credential(target.providerId,target.baseUrl,null,target.account,target.apiKey);
+    }
+    /**
+     * 积分/余额/额度用尽类拒绝：账号级不可用，与模型无关。
+     * 兼容 JSON 嵌套（error.data.code）、纯文本业务码与中文提示。
+     */
+    private static boolean isAccountCreditExhaustion(int status, String body) {
+        if(status==402) return true;
+        if(body==null || body.isEmpty()) return false;
+        String lower=body.toLowerCase(java.util.Locale.ROOT);
+        if(lower.contains("credits_exhausted") || lower.contains("credit exhausted")
+                || lower.contains("insufficient_quota") || lower.contains("insufficient quota")
+                || lower.contains("insufficient_balance") || lower.contains("insufficient balance")
+                || lower.contains("credit balance is too low") || lower.contains("out of credits")
+                || lower.contains("积分余额不足") || lower.contains("余额不足")
+                || lower.contains("积分不足") || lower.contains("额度已用尽")
+                || lower.contains("额度用尽") || lower.contains("积分已用尽")
+                || lower.contains("额度不足") || lower.contains("配额已用尽")
+                || lower.contains("配额不足") || lower.contains("额度已用完")
+                || lower.contains("余额不足")) return true;
+        return java.util.regex.Pattern.compile(
+                "(?i)(?:\\bcode\\b[^0-9]{0,12}(?:14018|1000007|4008)\\b|\\[(?:14018|1000007|4008)\\])")
+                .matcher(body).find();
     }
     private long accountRefusalWait(RouteTarget target) {
-        long wait=preflightRateWait(target),now=System.currentTimeMillis();
-        String creditKey=workBuddyCreditHoldKey(target);
+        long wait=Math.max(preflightRateWait(target), accountHoldOnlyWait(target)),now=System.currentTimeMillis();
+        if(workBuddyPoolAccount(target)) {
+            String key=restKeyOf(target);
+            Long until=conversationRefusals().get(key);
+            if(until!=null){if(until<=now)conversationRefusals().remove(key,until);else wait=Math.max(wait,until-now);}
+        }
+        return Math.max(0,wait);
+    }
+    /** 明确的账号级保持（额度耗尽 24h / 登录失效 15min），不含普通限流 rateRest。 */
+    private long accountHoldOnlyWait(RouteTarget target) {
+        long wait=0,now=System.currentTimeMillis();
+        String creditKey=accountCreditHoldKey(target);
         if(creditKey!=null) {
             Long creditUntil=conversationRefusals().get(creditKey);
             if(creditUntil!=null) { if(creditUntil<=now) conversationRefusals().remove(creditKey,creditUntil); else wait=Math.max(wait,creditUntil-now); }
         }
-        String key=restKeyOf(target);
-        Long until=conversationRefusals().get(key);
-        if(until!=null){if(until<=now)conversationRefusals().remove(key,until);else wait=Math.max(wait,until-now);}
+        String authKey=accountAuthHoldKey(target);
+        if(authKey!=null) {
+            Long authUntil=conversationRefusals().get(authKey);
+            if(authUntil!=null) { if(authUntil<=now) conversationRefusals().remove(authKey,authUntil); else wait=Math.max(wait,authUntil-now); }
+        }
         return Math.max(0,wait);
     }
+    private boolean isPriorityAccountRouting(String providerId) {
+        JSONObject p = providerId==null ? null : getProviderById(providerId);
+        return p != null && "priority".equals(AccountRoutingPolicy.mode(p));
+    }
     private void rememberAccountRefusal(RouteTarget target,Attempt attempt) {
-        boolean auth=attempt.workBuddyAuthRejected && attempt.status==401 && workBuddyPoolAccount(target);
-        if(target.account==null || (!auth && attempt.status!=429 && attempt.status!=402) || !accountSwitchAllowed(attempt))return;
-        // These adapters own their typed cooldown and no-replay policies; do not duplicate them.
-        if(java.util.Arrays.asList("trae-cn","doubao-work","qoder_cn","raccoon","loomy","cline","catpaw","github-copilot","minimax-code").contains(target.providerId))return;
-        long now=System.currentTimeMillis();String hint=attempt.retryAfter;
-        if(!auth && WorkBuddyQuotaCooldown.creditExhausted(attempt.body)) {
-            // 积分/加量包用尽不会自行恢复：在冷却存储内按住 24h（重启网关即清），
-            // 期间优先级路由直接走后面的号，不再周期性回头撞空积分号。
-            String creditKey=workBuddyCreditHoldKey(target);
-            long creditUntil=now+CooldownFeedback.MAX_RESET_MS;
-            java.util.concurrent.ConcurrentHashMap<String,Long> creditHolds=conversationRefusals();
-            if(creditKey!=null && (creditHolds.size()<4096 || creditHolds.containsKey(creditKey)))
-                creditHolds.merge(creditKey,creditUntil,Math::max);
-        }
-        if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
-        long until=auth ? now+REST_FAIL_MS : Math.min(now+CooldownFeedback.MAX_RESET_MS,
-                Math.max(CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS),
-                        CooldownFeedback.upstreamResetAt(attempt.body,now)));
+        if(target==null || target.account==null || attempt==null || attempt.ok || attempt.localRejection) return;
+        long now=System.currentTimeMillis();
+        boolean credit=isAccountCreditExhaustion(attempt.status,attempt.body)
+                || WorkBuddyQuotaCooldown.creditExhausted(attempt.body);
+        // 额度保持仅用于 WorkBuddy、小浣熊以及 priority 模式账号池；其它适配器保留自身原生冷却节奏。
+        boolean managePool = workBuddyPoolAccount(target) || "raccoon".equals(target.providerId) || isPriorityAccountRouting(target.providerId);
+        if(!managePool) return;
+        boolean wbAuth=attempt.workBuddyAuthRejected && attempt.status==401 && workBuddyPoolAccount(target);
+        boolean auth=attempt.status==401 || attempt.status==403;
+        boolean rate=attempt.status==429 || attempt.status==408 || attempt.status==402;
+        if(!credit && !auth && !rate && !wbAuth) return;
         java.util.concurrent.ConcurrentHashMap<String,Long> holds=conversationRefusals();
         if(holds.size()>=4096)holds.entrySet().removeIf(row->row.getValue()<=now);
-        String key=auth ? workBuddyAuthHoldKey(target) : restKeyOf(target);
-        if(key!=null && (holds.size()<4096 || holds.containsKey(key)))holds.merge(key,until,Math::max);
+        if(credit) {
+            // 积分/额度用尽不会自行恢复：按住账号 24h（重启网关或重新登录后清），期间所有模型都跳过它。
+            String creditKey=accountCreditHoldKey(target);
+            if(creditKey!=null && (holds.size()<4096 || holds.containsKey(creditKey)))
+                holds.merge(creditKey,now+CooldownFeedback.MAX_RESET_MS,Math::max);
+        }
+        if(auth) {
+            String authKey=wbAuth ? workBuddyAuthHoldKey(target) : accountAuthHoldKey(target);
+            long authMs=wbAuth ? REST_FAIL_MS : ACCOUNT_DEMOTE_MS;
+            if(authKey!=null && (holds.size()<4096 || holds.containsKey(authKey)))
+                holds.merge(authKey,now+authMs,Math::max);
+        }
+        if(rate && !credit) {
+            String hint=attempt.retryAfter;
+            if(hint==null && attempt.response!=null)hint=attempt.response.getHeader("Retry-After");
+            long until=Math.min(now+CooldownFeedback.MAX_RESET_MS,
+                    Math.max(CommercialKeyPool.retryAfterDeadline(hint,now,REST_QUOTA_MS),
+                            CooldownFeedback.upstreamResetAt(attempt.body,now)));
+            String key=restKeyOf(target);
+            if(key!=null && (holds.size()<4096 || holds.containsKey(key)))holds.merge(key,until,Math::max);
+        }
     }
     private static SessionAffinity.Target affinityGiftTarget(RouteTarget target) {
         if (target == null || !target.zcodeGiftCandidate || !"zcode".equals(target.providerId)) return null;
@@ -17021,14 +17080,27 @@ public class GatewayServer extends NanoHTTPD {
      */
     private static boolean universalSwitchAllowed(RequestContext request, Attempt attempt, boolean hasRemaining) {
         if(!hasRemaining || attempt==null || attempt.ok) return false;
-        if(attempt.zcodeModelQuota || attempt.doubaoQuotaExhausted || attempt.redirected || attempt.protocolFailure) return false;
-        if(attempt.body != null && attempt.body.contains("\"raccoon_restricted\"")) return false;
+        if(attempt.zcodeModelQuota || attempt.redirected || attempt.protocolFailure) return false;
         if(request != null && !request.mayContinueAfterRejection()) return false;
         String lower = attempt.body == null ? "" : attempt.body.toLowerCase(java.util.Locale.ROOT);
         if(overflowed(attempt.status, lower)) return false;
-        if(!attempt.sent || attempt.preSendTransport || attempt.localRejection) return true;
+        if(attempt.body != null && attempt.body.contains("\"raccoon_restricted\"")) return false;
+        // 请求参数/格式本身的本地拒绝换哪个号都一样，绝不换号；只有账号级冷却或额度尽才换。
+        if(attempt.localRejection && !"Account is in rate-limit cooldown".equals(attempt.body)) return false;
+        if(isAccountCreditExhaustion(attempt.status, attempt.body)
+                || WorkBuddyQuotaCooldown.creditExhausted(attempt.body)) return true;
+        if (loomyAccountRejection(attempt.body)) return true;
+        if(attempt.status==400 || attempt.status==422) return retryable(attempt.status, attempt.body);
+        if(!attempt.sent || attempt.preSendTransport) return true;
         return attempt.status==401 || attempt.status==402 || attempt.status==403
                 || attempt.status==408 || attempt.status==429;
+    }
+    /** Loomy wraps non-expired account rejections in status 502 but keeps the upstream status in the body. */
+    private static boolean loomyAccountRejection(String body) {
+        if (body == null || body.isEmpty()) return false;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"upstream_status\"\\s*:\\s*(401|402|403|408|429)").matcher(body);
+        return m.find();
     }
     private static SessionAffinity.Target affinityTarget(RouteTarget t, CommercialKeyPool.Credential c) {
         if(t==null || c==null || t.providerId==null || t.baseUrl==null || t.upstreamModel==null) return null;
@@ -17080,6 +17152,18 @@ public class GatewayServer extends NanoHTTPD {
         }
         @Override public void close() throws IOException { try { super.close(); } finally { if(!writing) onWriteComplete(false); } }
     }
+    /** 仅「顺序主备（order）」路由组允许跨模型回退；rotate/manual/usage 与直连模型走各自规则。 */
+    private boolean isGroupOrderStrategy(String model) {
+        if (model == null || !model.startsWith("group/")) return false;
+        JSONArray groups = configJson.optJSONArray("groups");
+        for (int i = 0; groups != null && i < groups.length(); i++) {
+            JSONObject group = groups.optJSONObject(i);
+            if (group != null && model.substring(6).equals(group.optString("id")))
+                return "order".equals(group.optString("strategy", "order"));
+        }
+        return false;
+    }
+
     private boolean isUsageGroup(String model) {
         if (model == null || !model.startsWith("group/")) return false;
         JSONArray groups = configJson.optJSONArray("groups");
@@ -18086,7 +18170,7 @@ public class GatewayServer extends NanoHTTPD {
                         skipBare429Cooldown = !request.claimAntigravityBare429Cooldown(bareIdentity);
                     }
                     if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
-                    if(!last.ok && !skipBare429Cooldown && (workBuddyPoolAccount(target) || (request!=null && request.accountConversation)))
+                    if(!last.ok && !skipBare429Cooldown && target != null && target.account != null)
                         rememberAccountRefusal(target,last);
                     // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx 若只做本次
                     // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
@@ -18111,11 +18195,32 @@ public class GatewayServer extends NanoHTTPD {
                         }
                         return last.response;
                     }
-                    boolean sameProviderLeft = false;
+                    // 顺序主备：只有路由组（group/...）才允许跨模型回退（先试完当前模型全部账号再切下一个模型）；
+                    // 直连 provider/model 只允许在同 provider 同模型的兄弟账号之间切号，绝不跨模型。
+                    String canonicalRequested = requestedModel == null ? "" : customNames().canonical(requestedModel);
+                    String groupModelName = canonicalRequested != null && canonicalRequested.startsWith("group/")
+                            ? canonicalRequested : requestedModel;
+                    boolean isGroupOrderRoute = isGroupOrderStrategy(groupModelName);
+                    boolean sameProviderLeft = false, sameModelSiblingLeft = false;
                     for (RouteTarget cand : remaining) {
-                        if (cand != null && target != null && java.util.Objects.equals(cand.providerId, target.providerId)) { sameProviderLeft = true; break; }
+                        if (cand == null || target == null) continue;
+                        if (java.util.Objects.equals(cand.providerId, target.providerId)) {
+                            sameProviderLeft = true;
+                            if (java.util.Objects.equals(cand.upstreamModel, target.upstreamModel)) sameModelSiblingLeft = true;
+                        }
                     }
-                    boolean universalSwitch = enabled && !commercial && universalSwitchAllowed(request, last, sameProviderLeft);
+                    boolean originalExpandPool = target != null
+                            && !java.util.Arrays.asList("raccoon", "loomy", "cline").contains(target.providerId);
+                    boolean raccoonPriorityCredit = target != null && "raccoon".equals(target.providerId)
+                            && isPriorityAccountRouting(target.providerId)
+                            && (isAccountCreditExhaustion(last.status, last.body)
+                                    || WorkBuddyQuotaCooldown.creditExhausted(last.body));
+                    boolean switchScope = isGroupOrderRoute
+                            || (raccoonPriorityCredit && sameModelSiblingLeft)
+                            || (originalExpandPool && sameProviderLeft);
+                    boolean switchTargetAvailable = isGroupOrderRoute ? !remaining.isEmpty() : sameProviderLeft;
+                    boolean universalSwitch = enabled && !commercial && switchScope
+                            && universalSwitchAllowed(request, last, switchTargetAvailable);
                     // Queue acknowledgements and uncertain special-adapter execution are terminal.
                     // Return before affinity invalidation, cooldowns, or another account/target.
                     if(last.stopFallback) {
@@ -19602,6 +19707,7 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private boolean isResting(RouteTarget t) {
+        if (accountHoldOnlyWait(t) > 0) return true;
         long now = System.currentTimeMillis();
         sweepExpiredRests(now);
         String key = restKeyOf(t);
@@ -21533,7 +21639,8 @@ public class GatewayServer extends NanoHTTPD {
                                 .put("code", 200109)
                                 .put("resets_at", resetsAtSec)).toString();
                     } else {
-                        errBody=raccoonError.json==null ? "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}" : safeUpstreamErrorJson(raccoonError.text,target);
+                        errBody=raccoonError.complete ? safeUpstreamErrorJson(raccoonError.text==null ? "" : raccoonError.text, target)
+                                : "{\"error\":{\"message\":\"Upstream error unavailable or truncated [REDACTED]\"}}";
                     }
                 } else errBody=readUpstreamError(conn, target, out, maskSession, statusCode);
                 if("raccoon".equals(target.providerId)) out.stopFallback=true;
@@ -25491,7 +25598,7 @@ public class GatewayServer extends NanoHTTPD {
             }
             if (!eligible.isEmpty()) {
                 selectRaccoonAccount(route, eligible);
-                route.raccoonRefreshDeferred = preflightRateWait(route) > 0;
+                route.raccoonRefreshDeferred = accountRefusalWait(route) > 0;
                 if (!route.raccoonRefreshDeferred && !prepareRaccoonAccount(route)) return null;
             }
             return route;
@@ -25726,7 +25833,7 @@ public class GatewayServer extends NanoHTTPD {
         for (JSONObject account : eligible) {
             route.account = account;
             route.apiKey = storedAccess(account);
-            long wait = raccoonRateWait(route, now);
+            long wait = accountRefusalWait(route);
             if (wait == 0) {
                 ready.add(account);
             } else if (wait < earliest) {
@@ -25959,11 +26066,33 @@ public class GatewayServer extends NanoHTTPD {
     /** Expand account-backed compatible routes without refreshing unused credentials. */
     private List<RouteTarget> accountCandidates(RouteTarget selected) {
         List<RouteTarget> result=new ArrayList<>();result.add(selected);
-        if(selected.account==null || selected.commercialCandidates!=null
-                || !java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity","trae").contains(selected.protocol)
-                || java.util.Arrays.asList("raccoon","loomy","cline").contains(selected.providerId))return result;
+        if(selected.account==null || selected.commercialCandidates!=null)return result;
+        // 保持原有协议白名单的兄弟账号展开范围，并新增小浣熊（用户明确使用的多账号池）；
+        // loomy/cline/minimax/deepseek-web 等适配器保留原生单候选展开契约。
+        if(!java.util.Arrays.asList("openai","anthropic","responses","codex","doubao-work","antigravity","trae").contains(selected.protocol)
+                || java.util.Arrays.asList("loomy","cline").contains(selected.providerId)) return result;
         JSONObject provider=getProviderById(selected.providerId);if(provider==null)return result;
-        List<JSONObject> slots=new ArrayList<>(AccountPoolPolicy.routingAccounts(provider));
+        List<JSONObject> slots=new ArrayList<>();
+        if("raccoon".equals(selected.providerId)) {
+            // 这些供应商只认 accounts 数组（不把 provider.keys 的独立 key 当账号），
+            // 逐个按各自可用性规则展开，确保路由组里同模型的第二个号是真实后备候选。
+            JSONArray accounts=provider.optJSONArray("accounts");
+            boolean scoped=provider.optBoolean("accessAccountCatalogScoped",false)
+                    || GatewayAccessCatalog.hasAccountCatalog(accounts);
+            long now=System.currentTimeMillis();
+            for(int i=0;accounts!=null && i<accounts.length();i++) {
+                JSONObject account=accounts.optJSONObject(i);
+                if(account==null || !AccountGenerations.enabled(account)) continue;
+                if("raccoon".equals(selected.providerId)) {
+                    if(!qoderEnabled(account) || storedAccess(account).isEmpty()) continue;
+                } else if("loomy".equals(selected.providerId)) {
+                    if(!GatewayAccessCatalog.loomyAccountUsable(account,selected.upstreamModel,scoped,now)) continue;
+                } else if(storedAccess(account).isEmpty()) continue;
+                slots.add(account);
+            }
+        } else {
+            slots.addAll(AccountPoolPolicy.routingAccounts(provider));
+        }
         if ("zcode".equals(selected.providerId) && zcodeHasAnyEnabledJwtAccount()) {
             slots.removeIf(a -> a.optString("plan", "").trim().isEmpty());
         }
@@ -28414,6 +28543,19 @@ public class GatewayServer extends NanoHTTPD {
             if (workBuddy) WorkBuddyFailure.enrichErrorEnvelope(safe);
             return safe.toString();
         } catch (Exception ignored) {
+            // Plain-text upstream refusals (e.g. raccoon "[1000007] 积分余额不足", "[14003] too many requests")
+            // carry the exact account/quota evidence routers and clients need. Keep a scrubbed, length-bounded
+            // copy in the standard error.message envelope instead of discarding it as REDACTED.
+            if (body != null) {
+                String trimmed = body.trim();
+                if (!trimmed.isEmpty() && !trimmed.startsWith("<")) {
+                    String clipped = trimmed.length() > 4096 ? trimmed.substring(0, 4096) : trimmed;
+                    try {
+                        return new JSONObject().put("error", new JSONObject()
+                                .put("message", scrubUpstreamSecrets(clipped, target))).toString();
+                    } catch (Exception ignored2) { }
+                }
+            }
             return "{\"error\":{\"message\":\"Unstructured upstream error [REDACTED]\"}}";
         }
     }
@@ -28465,8 +28607,15 @@ public class GatewayServer extends NanoHTTPD {
                     .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                     .decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString();
             com.gaeul.allin.json.JSONTokener parser = new com.gaeul.allin.json.JSONTokener(body);
-            Object parsed = parser.nextValue();
-            if (!(parsed instanceof JSONObject) || parser.nextClean() != 0) return result;
+            Object parsed = null;
+            try { parsed = parser.nextValue(); } catch (RuntimeException invalidJson) {
+                result.safe = safeUpstreamErrorJson(body, target);
+                return result;
+            }
+            if (!(parsed instanceof JSONObject) || parser.nextClean() != 0) {
+                result.safe = safeUpstreamErrorJson(body, target);
+                return result;
+            }
             JSONObject json = (JSONObject) parsed;
             UsageLedger.Row row = U_ROW.get();
             if (row != null) { absorbUsage(row, json.optJSONObject("usage"));
