@@ -10307,6 +10307,13 @@ public class GatewayServer extends NanoHTTPD {
                     JSONArray out = new JSONArray();
                     java.util.Set<String> seenIds = new java.util.HashSet<String>();
                     java.util.Map<String, String> renamedGroupIds = new java.util.LinkedHashMap<String, String>();
+                    // 全量保存时允许逐个清理已删除供应商的旧引用。每个原组只能继承一次。
+                    Map<String, JSONArray> previousTargets = new HashMap<>();
+                    JSONArray previousGroups = staged.optJSONArray("groups");
+                    for (int k = 0; previousGroups != null && k < previousGroups.length(); k++) {
+                        JSONObject old = previousGroups.optJSONObject(k);
+                        if (old != null) previousTargets.put(old.optString("id", "").trim(), old.optJSONArray("targets"));
+                    }
                     for (int i = 0; i < in.length(); i++) {
                         JSONObject g = in.optJSONObject(i);
                         if (g == null) continue;
@@ -10333,6 +10340,12 @@ public class GatewayServer extends NanoHTTPD {
                                     + " 不受支持（可选 order / rotate / manual / usage）");
                         }
 
+                        JSONArray prior = previousTargets.remove(isValidGroupId(prevId) ? prevId : gid);
+                        Map<String, Integer> remaining = new HashMap<>();
+                        for (int k = 0; prior != null && k < prior.length(); k++) {
+                            String ref = prior.optString(k, "").trim();
+                            remaining.put(ref, remaining.getOrDefault(ref, 0) + 1);
+                        }
                         JSONArray targetsIn = g.optJSONArray("targets");
                         JSONArray targetsOut = new JSONArray();
                         for (int j = 0; targetsIn != null && j < targetsIn.length(); j++) {
@@ -10343,7 +10356,9 @@ public class GatewayServer extends NanoHTTPD {
                                 return errorResponse(400, "目标「" + t + "」格式不对，应为 provider/model");
                             }
                             if (getProviderById(pid) == null) {
-                                return errorResponse(400, "目标「" + t + "」指向的供应商 " + pid + " 不存在");
+                                int count = remaining.getOrDefault(t, 0);
+                                if (count == 0) return errorResponse(400, "目标「" + t + "」指向的供应商 " + pid + " 不存在");
+                                remaining.put(t, count - 1);
                             }
                             targetsOut.put(t);
                         }
