@@ -45,8 +45,9 @@ public final class WorkBuddyHarnessPolicy {
         while(m.find()) {out.append(prose(source.substring(last,m.start()),said));out.append(m.group());last=m.end();}
         return out.append(prose(source.substring(last),said)).toString();
     }
-    private static Object content(Object raw,boolean said,Report report) {
+    private static Object content(Object raw,boolean said,boolean user,Report report) {
         if(raw instanceof String) {
+            if(user && !instructionBlock((String)raw))return raw;
             String next=text((String)raw,said);if(!next.equals(raw))report.messages++;return next;
         }
         if(raw instanceof JSONArray) {
@@ -59,7 +60,7 @@ public final class WorkBuddyHarnessPolicy {
                     String key=keys.next();
                     if(!"type".equals(key)&&!"text".equals(key)&&!"cache_control".equals(key)){known=false;break;}
                 }
-                if(known)p.put("text",content(p.opt("text"),said,report));
+                if(known)p.put("text",content(p.opt("text"),said,user,report));
             }
         }
         return raw;
@@ -96,19 +97,15 @@ public final class WorkBuddyHarnessPolicy {
         "This complete workspace instruction baseline replaces all earlier workspace instruction baselines.",
         "This file changed after it was loaded. Use the following content instead of the previously loaded instructions from this file.",
         "Workspace instructions were omitted or truncated to fit the configured byte budget."};
-    private static boolean instructionBlock(Object raw) {
-        if(raw instanceof String) {
-            String s=(String)raw;
-            for(String marker:INSTRUCTION_MARKERS)if(s.contains(marker))return true;
-            return false;
-        }
-        if(raw instanceof JSONArray) {
-            JSONArray parts=(JSONArray)raw;
-            for(int i=0;i<parts.length();i++) {
-                JSONObject p=parts.optJSONObject(i);
-                if(p!=null&&p.opt("text") instanceof String&&instructionBlock(p.opt("text")))return true;
-            }
-        }
+    private static boolean instructionBlock(String raw) {
+        String s=raw.trim();
+        if(s.startsWith("<system-reminder>") && s.endsWith("</system-reminder>"))
+            s=s.substring("<system-reminder>".length()).trim();
+        int end=s.indexOf('\n');
+        if(end<0)return false;
+        String header=s.substring(0,end).trim();
+        for(String marker:INSTRUCTION_MARKERS)if(header.startsWith(marker))
+            return !marker.endsWith(": ") || header.endsWith("AGENTS.md");
         return false;
     }
     /** Mutates a caller-owned deep copy only. */
@@ -119,11 +116,9 @@ public final class WorkBuddyHarnessPolicy {
             String role=m.optString("role");
             if(!"system".equals(role)&&!"developer".equals(role)&&!"user".equals(role)&&!"assistant".equals(role))continue;
             if(m.has("signature"))continue;
-            boolean instruction="system".equals(role)||"developer".equals(role)
-                    ||("user".equals(role)&&instructionBlock(m.opt("content")));
-            if(m.has("content"))m.put("content",content(m.opt("content"),!instruction,report));
+            if(m.has("content"))m.put("content",content(m.opt("content"),"assistant".equals(role),"user".equals(role),report));
         }
-        if(chat.has("system"))chat.put("system",content(chat.opt("system"),false,report));
+        if(chat.has("system"))chat.put("system",content(chat.opt("system"),false,false,report));
         for(String key:new String[]{"tools","functions"}) {
             JSONArray tools=chat.optJSONArray(key);
             for(int i=0;tools!=null&&i<tools.length();i++) {

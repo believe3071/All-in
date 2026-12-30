@@ -119,6 +119,32 @@ public final class UniversalFailoverHttpTest {
      * 400 纯文本额度用尽（1000007）必须切到下一个号并记为账号级 24h 保持；
      * 下一个请求必须直接锁定可用号，不再切回积分用完的号。
      */
+    private static void raccoonRefusalEvidence() throws Exception {
+        int fixture=0;
+        for(String payload:new String[]{"{\"error\":{\"message\":\"invalid input\",\"echo\":\"insufficient_quota\"}}",
+                "{\"metadata\":{\"code\":14018},\"request_id\":\"14018\"}","invalid parameter 14018"}) {
+            expect(!GatewayServer.isAccountCreditExhaustion("raccoon",422,payload),"ignore unrelated quota evidence");
+            JSONObject cfg=poolConfig("raccoon","https://invalid-"+(++fixture)+".example.invalid/v1",2);
+            try(MockUpstream up=new MockUpstream((req,n)->new Reply(422,"application/json",payload));
+                    GatewayHarness gw=new GatewayHarness(cfg,up)) {
+                for(int i=0;i<2;i++) expect(post(gw.port(),"/v1/chat/completions",body(false),null).status==422,"preserve invalid request");
+                expect(up.requests.size()==2 && hasToken(up.requests.get(1),"token-A1"),"no replay or account hold: " + payload + " sends=" + up.requests.size());
+            }
+        }
+        expect(GatewayServer.isAccountCreditExhaustion("workbuddy",429,"{\"error\":{\"data\":{\"code\":14018}}}"),"nested credit code");
+        for(String payload:new String[]{"{\"error\":{\"code\":\"quota_exceeded\"}}",
+                "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"retry in 14 seconds\"}}"}) {
+            expect(!GatewayServer.isAccountCreditExhaustion("raccoon",429,payload),"temporary rate limit");
+            JSONObject cfg=poolConfig("raccoon","https://rate-"+(++fixture)+".example.invalid/v1",2);
+            try(MockUpstream up=new MockUpstream((req,n)->hasToken(req,"token-A1")?new Reply(429,"application/json",payload):okReply());
+                    GatewayHarness gw=new GatewayHarness(cfg,up)) {
+                for(int i=0;i<2;i++) expect(post(gw.port(),"/v1/chat/completions",body(false),null).status==200,"use spare on 429");
+                expect(up.requests.size()==3 && hasToken(up.requests.get(0),"token-A1") && hasToken(up.requests.get(1),"token-A2")
+                        && hasToken(up.requests.get(2),"token-A2"),"A1 then A2, short cooldown skips A1");
+            }
+        }
+    }
+
     private static void raccoonPriorityCreditFailoverAndLock() throws Exception {
         JSONObject cfg = poolConfig("raccoon", "https://raccoon.example.invalid/v1", 2);
         try (MockUpstream up = new MockUpstream((req, n) -> {
@@ -233,11 +259,67 @@ public final class UniversalFailoverHttpTest {
         }
     }
 
+    private static void creditScopeAndRecovery() throws Exception {
+        for(String[] pair:new String[][]{{"workbuddy","14018"},{"workbuddy-ai","14018"},{"raccoon","1000007"},{"trae-cn","4008"}}) {
+            for(String msg:new String[]{"["+pair[1]+"]","code "+pair[1],"{\"error\":{\"data\":{\"code\":"+pair[1]+"}}}"}) {
+                expect(GatewayServer.isAccountCreditExhaustion(pair[0],429,msg),"own business code "+pair[0]);
+                expect(!GatewayServer.isAccountCreditExhaustion("custom-a",402,msg),"foreign business code "+msg);
+            }
+        }
+        for(String msg:new String[]{null,"","payment required","subscription expired","{\"error\":{\"code\":\"plan_required\"}}"})
+            expect(!GatewayServer.isAccountCreditExhaustion("workbuddy",402,msg),"402 lacks credit evidence");
+        expect(GatewayServer.isAccountCreditExhaustion("custom-a",402,"insufficient_balance"),"explicit balance evidence");
+        JSONObject cfg=poolConfig("raccoon","https://recover.example.invalid/v1",2);
+        try(MockUpstream up=new MockUpstream((req,n)->n==1?new Reply(402,"application/json","{\"error\":{\"code\":1000007}} "):okReply());
+                GatewayHarness gw=new GatewayHarness(cfg,up)) {
+            JSONObject balance=new JSONObject().put("kind","allowance").put("scope","account").put("unit","credits").put("remaining",0);
+            gw.gateway.setProviderBillingTransportForTest((provider,acct)->balance);
+            java.lang.reflect.Method fetch=GatewayServer.class.getDeclaredMethod("fetchBillingAllowance",String.class,JSONObject.class,long.class);
+            fetch.setAccessible(true);
+            expect(post(gw.port(),"/v1/chat/completions",body(false),null).status==200 && up.requests.size()==2,"402 switches account");
+            for(int i=0;i<5;i++) {
+                balance.put("remaining",i==0?0:5).put("stale",i==1).put("scope",i==2?"model":"account");
+                fetch.invoke(gw.gateway,"raccoon",account(i==3?"A2":"A1",1),Long.MAX_VALUE);
+                expect(post(gw.port(),"/v1/chat/completions",body(false),null).status==200 && up.requests.size()==3+i
+                        && hasToken(up.requests.get(2+i),i==4?"token-A1":"token-A2"),"balance recovery step "+i);
+            }
+        }
+    }
+
+    private static void traeOwnsCooldown() throws Exception {
+        String base="https://trae-credit.example.invalid/v1";
+        try(MockUpstream up=new MockUpstream((req,n)->okReply());
+                GatewayHarness gw=new GatewayHarness(poolConfig("trae-cn",base,2),up)) {
+            Class<?> route=Class.forName(GatewayServer.class.getName()+"$RouteTarget");
+            Class<?> attempt=Class.forName(GatewayServer.class.getName()+"$Attempt");
+            java.lang.reflect.Constructor<?> rc=route.getDeclaredConstructor(), ac=attempt.getDeclaredConstructor();
+            rc.setAccessible(true); ac.setAccessible(true);
+            Object target=rc.newInstance();
+            for(String field:new String[]{"providerId","baseUrl","account"}) {
+                java.lang.reflect.Field f=route.getDeclaredField(field); f.setAccessible(true);
+                f.set(target,field.equals("account")?account("A1",1):field.equals("baseUrl")?base:"trae-cn");
+            }
+            java.lang.reflect.Method fail=GatewayServer.class.getDeclaredMethod("traeV5Fail",attempt,String.class,int.class,String.class,String.class);
+            java.lang.reflect.Method remember=GatewayServer.class.getDeclaredMethod("rememberAccountRefusal",route,attempt);
+            java.lang.reflect.Method hold=GatewayServer.class.getDeclaredMethod("accountHoldOnlyWait",route);
+            java.lang.reflect.Method demote=GatewayServer.class.getDeclaredMethod("accountDemoteRemaining",route);
+            for(java.lang.reflect.Method m:new java.lang.reflect.Method[]{fail,remember,hold,demote}) m.setAccessible(true);
+            Object refusal=fail.invoke(gw.gateway,ac.newInstance(),"A1",429,"","4008");
+            remember.invoke(gw.gateway,target,refusal);
+            long wait=(Long)demote.invoke(gw.gateway,target);
+            expect(wait>1_790_000 && wait<=1_800_000,"Trae keeps its 30 minute demotion");
+            expect((Long)hold.invoke(gw.gateway,target)==0L,"Trae 4008 must not receive a second 24 hour hold");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        traeOwnsCooldown();
+        creditScopeAndRecovery();
         defaultBudgetCoversAllCandidates();
         nonJsonWorkBuddy429Switching();
         explicitAttemptBudgetRespected();
         raccoonPriorityCreditFailoverAndLock();
+        raccoonRefusalEvidence();
         groupTriesAllAccountsBeforeNextModel();
         directModelNeverSwitchesModel();
         groupLocksSecondAccountBeforeNextModel();

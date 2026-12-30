@@ -5893,6 +5893,23 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private JSONObject fetchBillingAllowance(String provider, JSONObject account, long softDeadlineNs) throws Exception {
+        // Snapshot before I/O. A late balance reply must not release a newer refusal.
+        JSONObject p=getProviderById(provider);
+        String key=p==null ? null : "acctcredit/"+CredentialIdentity.credential(provider,
+                p.optString("baseUrl","https://api.deepseek.com/v1"),null,account,null);
+        Long held=key==null ? null : conversationRefusals().get(key);
+        JSONObject result=readBillingAllowance(provider,account,softDeadlineNs);
+        if(held!=null && confirmedCreditRecovery(result)) conversationRefusals().remove(key,held);
+        return result;
+    }
+    static boolean confirmedCreditRecovery(JSONObject result) {
+        if(result==null || result.has("error") || result.optBoolean("stale",false)
+                || !"allowance".equals(result.optString("kind")) || !"account".equals(result.optString("scope"))
+                || !"credits".equals(result.optString("unit")) || !(result.opt("remaining") instanceof Number)) return false;
+        double remaining=result.optDouble("remaining",0);
+        return Double.isFinite(remaining) && remaining>0;
+    }
+    private JSONObject readBillingAllowance(String provider, JSONObject account, long softDeadlineNs) throws Exception {
         ProviderBillingTransport fixture = billingTransport;
         if (fixture != null) return fixture.allowance(provider, account);
         String token = account.optString("token", "");
@@ -16887,9 +16904,45 @@ public class GatewayServer extends NanoHTTPD {
      * 积分/余额/额度用尽类拒绝：账号级不可用，与模型无关。
      * 兼容 JSON 嵌套（error.data.code）、纯文本业务码与中文提示。
      */
-    private static boolean isAccountCreditExhaustion(int status, String body) {
-        if(status==402) return true;
+    static boolean isAccountCreditExhaustion(String provider, int status, String body) {
+        // HTTP 402 alone can mean a missing subscription or a paid-only model.
+        if(status==401 || status==403) return false;
         if(body==null || body.isEmpty()) return false;
+        String raw=body.trim();
+        if(raw.startsWith("[") && !raw.matches("(?s)^\\[(14018|1000007|4008)\\].*")) return false;
+        if(!raw.startsWith("{")) return creditMessage(provider,raw);
+        // Only inspect error fields. Request echoes, metadata and identifiers are not evidence.
+        try {
+            JSONObject root=new JSONObject(raw), error=root.optJSONObject("error");
+            return creditFields(provider,root) || creditFields(provider,error)
+                    || creditFields(provider,error==null ? null : error.optJSONObject("data"))
+                    || (root.opt("error") instanceof String && creditMessage(provider,root.getString("error")));
+        } catch(Exception malformed) { return false; }
+    }
+    private static boolean providerCreditCode(String provider,String code) {
+        return ("14018".equals(code) && WorkBuddyImages.isProvider(provider))
+                || ("1000007".equals(code) && "raccoon".equals(provider))
+                || ("4008".equals(code) && "trae-cn".equals(provider));
+    }
+    private static boolean creditFields(String provider,JSONObject obj) {
+        if(obj==null) return false;
+        for(String key:new String[]{"code","type"}) {
+            Object value=obj.opt(key);
+            if(!(value instanceof String || value instanceof Number)) continue;
+            String code=value.toString().trim().toLowerCase(java.util.Locale.ROOT);
+            if(providerCreditCode(provider,code)) return true;
+            switch(code) {
+                case "insufficient_quota":
+                case "credits_exhausted": case "insufficient_balance": return true;
+            }
+        }
+        for(String key:new String[]{"message","msg"})
+            if(obj.opt(key) instanceof String && creditMessage(provider,obj.getString(key))) return true;
+        return false;
+    }
+    private static final java.util.regex.Pattern CREDIT_CODE=java.util.regex.Pattern.compile(
+            "(?i)(?:\\bcode\\b[^0-9]{0,12}(14018|1000007|4008)\\b|\\[(14018|1000007|4008)\\])");
+    private static boolean creditMessage(String provider,String body) {
         String lower=body.toLowerCase(java.util.Locale.ROOT);
         if(lower.contains("credits_exhausted") || lower.contains("credit exhausted")
                 || lower.contains("insufficient_quota") || lower.contains("insufficient quota")
@@ -16901,9 +16954,8 @@ public class GatewayServer extends NanoHTTPD {
                 || lower.contains("额度不足") || lower.contains("配额已用尽")
                 || lower.contains("配额不足") || lower.contains("额度已用完")
                 || lower.contains("余额不足")) return true;
-        return java.util.regex.Pattern.compile(
-                "(?i)(?:\\bcode\\b[^0-9]{0,12}(?:14018|1000007|4008)\\b|\\[(?:14018|1000007|4008)\\])")
-                .matcher(body).find();
+        java.util.regex.Matcher m=CREDIT_CODE.matcher(body);
+        return m.find() && providerCreditCode(provider,m.group(1)==null ? m.group(2) : m.group(1));
     }
     private long accountRefusalWait(RouteTarget target) {
         long wait=Math.max(preflightRateWait(target), accountHoldOnlyWait(target)),now=System.currentTimeMillis();
@@ -16936,8 +16988,8 @@ public class GatewayServer extends NanoHTTPD {
     private void rememberAccountRefusal(RouteTarget target,Attempt attempt) {
         if(target==null || target.account==null || attempt==null || attempt.ok || attempt.localRejection) return;
         long now=System.currentTimeMillis();
-        boolean credit=isAccountCreditExhaustion(attempt.status,attempt.body)
-                || WorkBuddyQuotaCooldown.creditExhausted(attempt.body);
+        if(attempt.adapterCooldown || attempt.zcodeModelQuota || attempt.doubaoQuotaExhausted) return;
+        boolean credit=isAccountCreditExhaustion(target.providerId,attempt.status,attempt.body);
         // 额度保持仅用于 WorkBuddy、小浣熊以及 priority 模式账号池；其它适配器保留自身原生冷却节奏。
         boolean managePool = workBuddyPoolAccount(target) || "raccoon".equals(target.providerId) || isPriorityAccountRouting(target.providerId);
         if(!managePool) return;
@@ -16948,10 +17000,12 @@ public class GatewayServer extends NanoHTTPD {
         java.util.concurrent.ConcurrentHashMap<String,Long> holds=conversationRefusals();
         if(holds.size()>=4096)holds.entrySet().removeIf(row->row.getValue()<=now);
         if(credit) {
-            // 积分/额度用尽不会自行恢复：按住账号 24h（重启网关或重新登录后清），期间所有模型都跳过它。
+            // A fresh positive account balance can release this hold before the 24h deadline.
             String creditKey=accountCreditHoldKey(target);
-            if(creditKey!=null && (holds.size()<4096 || holds.containsKey(creditKey)))
-                holds.merge(creditKey,now+CooldownFeedback.MAX_RESET_MS,Math::max);
+            if(creditKey!=null && (holds.size()<4096 || holds.containsKey(creditKey))) {
+                holds.merge(creditKey,now+CooldownFeedback.MAX_RESET_MS,(old,next)->Math.max(old+1,next));
+                attempt.creditHeld=true;
+            }
         }
         if(auth) {
             String authKey=wbAuth ? workBuddyAuthHoldKey(target) : accountAuthHoldKey(target);
@@ -17093,7 +17147,7 @@ public class GatewayServer extends NanoHTTPD {
      * Applies to every non-commercial provider regardless of adapter stopFallback flags or
      * non-JSON error envelopes, but never after downstream model business bytes were sent.
      */
-    private static boolean universalSwitchAllowed(RequestContext request, Attempt attempt, boolean hasRemaining) {
+    private static boolean universalSwitchAllowed(String provider, RequestContext request, Attempt attempt, boolean hasRemaining) {
         if(!hasRemaining || attempt==null || attempt.ok) return false;
         if(attempt.zcodeModelQuota || attempt.redirected || attempt.protocolFailure) return false;
         if(request != null && !request.mayContinueAfterRejection()) return false;
@@ -17102,8 +17156,7 @@ public class GatewayServer extends NanoHTTPD {
         if(attempt.body != null && attempt.body.contains("\"raccoon_restricted\"")) return false;
         // 请求参数/格式本身的本地拒绝换哪个号都一样，绝不换号；只有账号级冷却或额度尽才换。
         if(attempt.localRejection && !"Account is in rate-limit cooldown".equals(attempt.body)) return false;
-        if(isAccountCreditExhaustion(attempt.status, attempt.body)
-                || WorkBuddyQuotaCooldown.creditExhausted(attempt.body)) return true;
+        if(isAccountCreditExhaustion(provider,attempt.status, attempt.body)) return true;
         if (loomyAccountRejection(attempt.body)) return true;
         if(attempt.status==400 || attempt.status==422) return retryable(attempt.status, attempt.body);
         if(!attempt.sent || attempt.preSendTransport) return true;
@@ -18184,19 +18237,20 @@ public class GatewayServer extends NanoHTTPD {
                                 target.providerId, target.baseUrl, null, target.account, target.apiKey);
                         skipBare429Cooldown = !request.claimAntigravityBare429Cooldown(bareIdentity);
                     }
-                    if(!last.ok)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     if(!last.ok && !skipBare429Cooldown && target != null && target.account != null)
                         rememberAccountRefusal(target,last);
+                    if(!last.ok && !last.creditHeld)last.response=visibleCooldown(last,target,guardResult,!skipBare429Cooldown);
                     // 账号级故障降级保持：不依赖上游错误码。裸 401 / 5xx 若只做本次
                     // fallback，下一请求会按优先度重新撞回同一个坏号；记 15 分钟让候选筛选跳过它。
                     // 429 是限流窗口而非账号失效：按模型冷却到上游恢复时刻，不连坐同账号其它模型，
                     // 让路由组顺序主备继续往下切。已有明确业务码的仍走各自专门冷却。
                     if(!last.ok && last.sent && accountSwitchAllowed(last) && !skipBare429Cooldown
                             && target!=null && target.account!=null && !target.account.optString("id","").isEmpty()
-                            && (last.status==401 || last.status==402 || last.status==403 || last.status>=500)) {
+                            && !last.creditHeld && !last.adapterCooldown
+                            && (last.status==401 || last.status==403 || last.status>=500)) {
                         String failureBody=last.body==null?"":last.body;
-                        boolean typedCode=failureBody.contains("code 4011")||failureBody.contains("code 4008")
-                                ||failureBody.contains("code 5900000")||failureBody.contains("code 4001");
+                        boolean typedCode="trae-cn".equals(target.providerId) && (failureBody.contains("code 4011")||failureBody.contains("code 4008")
+                                ||failureBody.contains("code 5900000")||failureBody.contains("code 4001"));
                         if(!typedCode) demoteAccount(target.providerId,target.account.optString("id"),
                                 System.currentTimeMillis()+ACCOUNT_DEMOTE_MS);
                     }
@@ -18226,16 +18280,16 @@ public class GatewayServer extends NanoHTTPD {
                     }
                     boolean originalExpandPool = target != null
                             && !java.util.Arrays.asList("raccoon", "loomy", "cline").contains(target.providerId);
-                    boolean raccoonPriorityCredit = target != null && "raccoon".equals(target.providerId)
+                    boolean raccoonPriorityRefusal = target != null && "raccoon".equals(target.providerId)
                             && isPriorityAccountRouting(target.providerId)
-                            && (isAccountCreditExhaustion(last.status, last.body)
-                                    || WorkBuddyQuotaCooldown.creditExhausted(last.body));
+                            && (isAccountCreditExhaustion(target.providerId,last.status, last.body)
+                                    || (last.status==429 && !last.executionUnknown));
                     boolean switchScope = isGroupOrderRoute
-                            || (raccoonPriorityCredit && sameModelSiblingLeft)
+                            || (raccoonPriorityRefusal && sameModelSiblingLeft)
                             || (originalExpandPool && sameProviderLeft);
                     boolean switchTargetAvailable = isGroupOrderRoute ? !remaining.isEmpty() : sameProviderLeft;
                     boolean universalSwitch = enabled && !commercial && switchScope
-                            && universalSwitchAllowed(request, last, switchTargetAvailable);
+                            && universalSwitchAllowed(target.providerId,request, last, switchTargetAvailable);
                     // Queue acknowledgements and uncertain special-adapter execution are terminal.
                     // Return before affinity invalidation, cooldowns, or another account/target.
                     if(last.stopFallback) {
@@ -18323,7 +18377,8 @@ public class GatewayServer extends NanoHTTPD {
                         if (last.failure!=null && last.failure.kind==UpstreamFailure.Kind.PROXY && !proxyOrTlsCorruption && !preSendTransport) return last.response;
                         if (!retryable(last.status, last.body)) return last.response;
                     }
-                    if (!last.workBuddyAuthRejected && !skipBare429Cooldown && !preSendTransport && !proxyOrTlsCorruption) rest(target, last.status);
+                    if (!last.creditHeld && !last.adapterCooldown && !last.zcodeModelQuota && !last.doubaoQuotaExhausted
+                            && !last.workBuddyAuthRejected && !skipBare429Cooldown && !preSendTransport && !proxyOrTlsCorruption) rest(target, last.status);
                     if ((preSendTransport || proxyOrTlsCorruption) && target.account != null) {
                         // 订阅账号在发包前即连接/TLS 失败属于通路故障而非账号本身问题：
                         // 同请求内跳过同一上游主机+网络快照下的兄弟账号，避免手机端排队撞超时。
@@ -19999,6 +20054,18 @@ public class GatewayServer extends NanoHTTPD {
         }
         if (status == 400 || status == 422) {
             // 400/422 要按措辞判断：额度、不支持、被拒、模型缺失、地区限制才算可换
+            if (b.trim().startsWith("{")) {
+                try {
+                    JSONObject root=new JSONObject(body), error=root.optJSONObject("error");
+                    StringBuilder evidence=new StringBuilder();
+                    for(JSONObject fields:new JSONObject[]{root,error,error==null?null:error.optJSONObject("data")}) {
+                        if(fields==null) continue;
+                        for(String key:new String[]{"code","type","message","msg","error"})
+                            if(fields.opt(key) instanceof String) evidence.append(' ').append(fields.getString(key));
+                    }
+                    b=evidence.toString().toLowerCase(java.util.Locale.ROOT);
+                } catch(Exception malformed) { return false; }
+            }
             return containsAny(b, "quota", "insufficient", "balance", "credit", "rate limit",
                     "too many requests", "not support", "unsupported", "not found",
                     "invalid_model", "invalid model", "model_not_found", "unknown model",
@@ -22244,9 +22311,9 @@ public class GatewayServer extends NanoHTTPD {
         if(!out.ok && U_ROW.get()!=null) {
             UsageLedger.Row row=U_ROW.get(); row.failureKind=out.failure.kind.name().toLowerCase(java.util.Locale.ROOT);
             recordRowFailureMeta(row, null, out.transportKind);
-            boolean structuredQoder="qoder".equals(target.protocol) && row.upstreamErrorCode!=null
+            boolean structuredCode=("qoder".equals(target.protocol)||"trae-cn".equals(target.providerId)) && row.upstreamErrorCode!=null
                     && row.upstreamErrorCode.matches("[0-9]{1,9}");
-            if(!structuredQoder) {
+            if(!structuredCode) {
                 String known=java.util.Arrays.asList("user_model_rate_limited","rate_limit","rate_limit_error","insufficient_quota","authentication_error","context_length_exceeded","overloaded_error","invalid_request_error").contains(out.failure.code)?out.failure.code:"";
                 row.upstreamErrorCode=!known.isEmpty()?known:extractSafeErrorCode(out.body);
             }
@@ -24576,6 +24643,7 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private void markTraeCreditLimit(Attempt out,String id,boolean refused) {
+        out.adapterCooldown=true;
         long now=System.currentTimeMillis();
         long end=traeCredits().until(id,now,refused);
         if(end==0) {
@@ -24592,6 +24660,7 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     private void markTraeRateLimit(Attempt attempt, String account, String code) {
+        attempt.adapterCooldown=true;
         if (attempt.status != 429 || account.isEmpty() || !"4011".equals(code)) return;
         long now = System.currentTimeMillis();
         int seconds = traeRateHistory(account).refused(now);
@@ -24615,6 +24684,31 @@ public class GatewayServer extends NanoHTTPD {
     }
 
     /** One v5 attempt with a fixed run_context.agent_type. Returns null while it is safe to abandon. */
+    private static void traeDispatch(UsageLedger.Row row,String model) {
+        if(row==null)return;
+        row.upstreamHttpStatus=0;
+        row.upstreamErrorCode="";
+        if("access_rejected_u002".equals(row.failureReason))row.failureReason="";
+        recordCallDispatched(row,model,1);
+    }
+
+    // Keep only numeric codes and an allowlisted reason. Never persist upstream free text.
+    static String traeErrorEvidence(UsageLedger.Row row,JSONObject err) {
+        JSONObject detail=err.optJSONObject("error");
+        String code=err.optString("code","").trim();
+        if((code.isEmpty()||"0".equals(code))&&detail!=null)code=detail.optString("code","").trim();
+        if(!code.matches("[0-9]{1,9}")||"0".equals(code))return "";
+        if(row!=null){
+            row.upstreamErrorCode=code;
+            if("4011".equals(code)){
+                for(JSONObject part:new JSONObject[]{err,detail})if(part!=null)
+                    for(String k:new String[]{"message","msg"})if(part.optString(k,"").trim().equalsIgnoreCase("access_rejected [U002]"))
+                        row.failureReason="access_rejected_u002";
+            }
+        }
+        return code;
+    }
+
     private static byte[] traeV5WireBody(HttpURLConnection conn,JSONObject body,boolean encrypt) throws Exception {
         String text=body.toString();
         if(!encrypt) return text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -24679,19 +24773,15 @@ public class GatewayServer extends NanoHTTPD {
             conn.connect();
             if(req!=null)req.check();
             out.sent=true;
-            try(OutputStream os=conn.getOutputStream()){os.write(bytes);}
+            final UsageLedger.Row evidence=U_ROW.get();
+            try(OutputStream os=conn.getOutputStream()){traeDispatch(evidence,modelKey);os.write(bytes);}
             int status=conn.getResponseCode();
+            recordCallReply(evidence,status,conn.getHeaderField("Retry-After"),null);
             if(status<200||status>=300) {
                 String text=traeBodyText(conn,true);
                 String code="";
                 try {
-                    JSONObject err=new JSONObject(text);
-                    Object raw=err.opt("code");
-                    if(raw!=null && raw!=JSONObject.NULL) code=String.valueOf(raw).trim();
-                    if(code.isEmpty() || "0".equals(code)) {
-                        JSONObject detail=err.optJSONObject("error");
-                        if(detail!=null && detail.opt("code")!=null) code=String.valueOf(detail.opt("code")).trim();
-                    }
+                    code=traeErrorEvidence(evidence,new JSONObject(text));
                 } catch(Exception ignored) { }
                 String body="Trae v5 请求失败（HTTP "+status+(code.isEmpty()?"":"，code "+code)+"）";
                 int mapped=status==429?429:(status>=400&&status<500?status:502);
@@ -24718,9 +24808,14 @@ public class GatewayServer extends NanoHTTPD {
                 byte[] bb=traeV5WireBody(c,body,encryptBody); c.setFixedLengthStreamingMode(bb.length);
                 if(req!=null){req.check();req.attach(c);}
                 c.connect();
-                try(OutputStream os=c.getOutputStream()){os.write(bb);}
+                try(OutputStream os=c.getOutputStream()){traeDispatch(evidence,modelKey);os.write(bb);}
                 int st=c.getResponseCode();
-                if(st<200||st>=300){ try{c.disconnect();}catch(Exception ignored){} throw new IOException("v5 continuation HTTP "+st); }
+                recordCallReply(evidence,st,c.getHeaderField("Retry-After"),null);
+                if(st<200||st>=300){
+                    try{traeErrorEvidence(evidence,new JSONObject(traeBodyText(c,true)));}catch(Exception ignored){}
+                    finally{c.disconnect();}
+                    throw new IOException("v5 continuation HTTP "+st);
+                }
                 InputStream ci=c.getInputStream(); String cenc=c.getContentEncoding();
                 if("gzip".equalsIgnoreCase(cenc)) ci=new java.util.zip.GZIPInputStream(ci);
                 contConns.add(c);
@@ -24757,6 +24852,7 @@ public class GatewayServer extends NanoHTTPD {
             };
             TraeV5.EventStream evStream=new TraeV5.EventStream(in,prepared.toolMap.fullToOrig,continuation,contTurn,prepared.toolMap.searchTools,noTools,TraeV5.buildFollowUpBody(prepared.body));
             evStream.onQueueListener(qListener);
+            evStream.upstreamErrorObserver=err->traeErrorEvidence(evidence,err);
             ts=new TraeStream(evStream,
                     noTools?null:payload.optJSONArray("tools"),requested,req,usage,outputLimit,format==null?null:format.output(mask,configJson.optJSONObject("middleware")));
             ts.firstByteBudget(firstByteBudgetMs);
@@ -24913,9 +25009,12 @@ public class GatewayServer extends NanoHTTPD {
     private Attempt traeV5Fail(Attempt out,String accountId,int status,String body,String code) {
         out.ok=false; out.status=status; out.body=body;
         if("4011".equals(code)) {
-            out.status=429; out.body="Trae 上游限流（code 4011），按优先度换下一个账号";
+            out.status=429; out.body="Trae 上游拒绝请求（code 4011），按优先度换下一个账号";
             out.accountExhausted=true;
             markTraeRateLimit(out,accountId,code);
+            UsageLedger.Row row=U_ROW.get();
+            if(row!=null && "access_rejected_u002".equals(row.failureReason))
+                out.body="Trae 上游访问被拒（HTTP "+row.upstreamHttpStatus+"，code 4011，U002）";
         } else if("4008".equals(code)) {
             out.accountExhausted=true;
             markTraeCreditLimit(out,accountId,true);
@@ -25420,6 +25519,7 @@ public class GatewayServer extends NanoHTTPD {
     /** 单次转发的结果：成功就直接是响应；失败带上状态码与错误体供 retryable 判定 */
     private static class Attempt {
         long workBuddyQuotaReset, traeCreditReset;
+        boolean creditHeld, adapterCooldown;
         CallEvidence.Builder callObservation;
         boolean workBuddyAuthRejected;
         boolean stopFallback; // Terminal adapter result; preserve affinity and do not replay.

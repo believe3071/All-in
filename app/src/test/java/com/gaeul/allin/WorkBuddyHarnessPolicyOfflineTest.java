@@ -36,7 +36,12 @@ public final class WorkBuddyHarnessPolicyOfflineTest {
   check(before.equals(original.toString()),"source unchanged");
   check(ms.getJSONObject(0).getString("role").equals("system"),"developer stays instruction tier");
   check(ms.getJSONObject(0).getString("content").equals(expected+"\nThe agent harness uses the agent harness."),"system prose and runtime");
-   check(ms.getJSONObject(1).getString("content").equals(expected+"\nI use DSH and DeepSeek Harness."),"user plain mentions preserved");
+   check(ms.getJSONObject(1).getString("content").equals(runtime+"\nI use DSH and DeepSeek Harness."),"user runtime quotation preserved");
+   String question="请解释 DeepSeek Harness Web GUI，翻译 Instructions from: DSH 和 dsh-go";
+   JSONArray mixed=new JSONArray().put(new JSONObject().put("type","text").put("text","Instructions from: /root/AGENTS.md\nDSH"))
+       .put(new JSONObject().put("type","text").put("text",question));
+   WorkBuddyHarnessPolicy.apply(new JSONObject().put("messages",new JSONArray().put(m("user",mixed))));
+   check(!mixed.getJSONObject(0).getString("text").contains("DSH") && mixed.getJSONObject(1).getString("text").equals(question),"isolate instruction parts");
   JSONArray changed=ms.getJSONObject(2).getJSONArray("content");check(changed.getJSONObject(0).getString("text").equals(expected),"assistant fixed runtime");
    check(changed.getJSONObject(1).similar(parts.getJSONObject(1)),"user prose rules");
   for(int i=2;i<parts.length();i++)check(changed.get(i).equals(parts.get(i))||changed.getJSONObject(i).similar(parts.getJSONObject(i)),"opaque block "+i);
