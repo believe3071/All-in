@@ -89,9 +89,11 @@ public final class TraeGatewayHttpTest {
                 }
                 boolean namedReply=namedStatus!=null && (m.startsWith("jn") || failing);
                 boolean answered=m.startsWith("jw") && !failing;
-                int status=namedReply?namedStatus.intValue():wrong&&failing?400:m.equals("401")?401:m.equals("400")?400:200;
-                boolean json=namedReply||(wrong&&failing)||m.equals("json")||status!=200;
+                boolean u002Reject=m.equals("u002-all")||(m.equals("u002-remote")&&body.contains("\"agent_type\":\"solo_agent_remote\""));
+                int status=u002Reject?403:namedReply?namedStatus.intValue():wrong&&failing?400:m.equals("401")?401:m.equals("400")?400:200;
+                boolean json=u002Reject||namedReply||(wrong&&failing)||m.equals("json")||status!=200;
                 String text=namedReply?(named>0?"{\"error\":{\"code\":"+named+",\"message\":\"synthetic function\"}}":"{\"error\":{\"message\":\"quota exceeded\"}}")
+                        :u002Reject?"{\"code\":4011,\"message\":\"access_rejected [U002]\"}"
                         :wrong&&failing?"{\"error\":{\"code\":"+(m.equals("wrong4001")?4001:m.equals("mixed1005_4001")?(failFirst==0?4001:1005):4008)+",\"message\":\"synthetic function\"}}"
                         :m.equals("sseusage4001")?(failing?"event: token_usage\ndata: {\"prompt_tokens\":111,\"completion_tokens\":7}\n\nevent: error\ndata: {\"code\":4001,\"message\":\"synthetic function\"}\n\n":"event: output_text_delta\ndata: {\"delta\":\"hello\"}\n\nevent: request_completion\ndata: {\"status\":\"completed\"}\n\n")
                         :sseWrong&&failing?"event: error\ndata: {\"code\":"+(m.equals("sse4001")?4001:1005)+",\"message\":\"synthetic function\"}\n\n"
@@ -130,7 +132,7 @@ public final class TraeGatewayHttpTest {
                     catch(IOException reset) { closed=true; }
                     if(closed) closedByGateway.incrementAndGet();
                 }
-                else if(m.equals("ok")||answered||((wrong||sseWrong)&&!failing&&!m.equals("sseusage4001"))) {out.write(bytes(END));out.flush();}
+                else if(m.equals("ok")||m.equals("u002-remote")||answered||((wrong||sseWrong)&&!failing&&!m.equals("sseusage4001"))) {out.write(bytes(END));out.flush();}
             } catch(Throwable e) {if(!server.isClosed())failure=e;}
         }
         public void close() throws Exception { release.countDown(); server.close();thread.join(3000);if(failure!=null)throw new AssertionError("upstream fixture",failure); }
@@ -458,7 +460,7 @@ public final class TraeGatewayHttpTest {
         return wire(u,index).getJSONObject("run_context").getJSONObject("agent");
     }
     private static void checkAgentOrder(Upstream u,int start) throws Exception {
-        String[] order={"solo_agent_lite","solo_agent_remote","chat_v3"};
+        String[] order={"solo_agent_remote","solo_agent_lite","chat_v3"};
         for(int i=0;i<order.length;i++) check(order[i].equals(agent(u,start+i).getString("agent_type")),"v5 agent order "+i);
     }
     /** A client that goes away mid-answer: Trae's connection is closed and no other candidate is asked. */
@@ -516,7 +518,7 @@ public final class TraeGatewayHttpTest {
             check(u.count.get()==before+2,"one retry, no more: "+(u.count.get()-before));
             check(u.seen.size()==seenStart+2,"two attempts recorded");
             JSONObject first=wire(u,seenStart), second=wire(u,seenStart+1);
-            check("solo_agent_lite".equals(agent(u,seenStart).getString("agent_type"))&&"solo_agent_remote".equals(agent(u,seenStart+1).getString("agent_type")),"lite then remote");
+            check("solo_agent_remote".equals(agent(u,seenStart).getString("agent_type"))&&"solo_agent_lite".equals(agent(u,seenStart+1).getString("agent_type")),"remote then lite");
             for(int i=seenStart;i<seenStart+2;i++) {
                 JSONObject a=agent(u,i);
                 check("fixture__dev".equals(a.getString("model_name"))&&"fixture".equals(a.getString("config_name")),"same catalog model across agents");
@@ -541,7 +543,7 @@ public final class TraeGatewayHttpTest {
             u.failFirst=1;before=u.count.get();seenStart=u.seen.size();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==200&&u.count.get()==before+2,"agent order resets on next request");
-            check("solo_agent_lite".equals(agent(u,seenStart).getString("agent_type"))&&"solo_agent_remote".equals(agent(u,seenStart+1).getString("agent_type")),"no remembered v3 function");
+            check("solo_agent_remote".equals(agent(u,seenStart).getString("agent_type"))&&"solo_agent_lite".equals(agent(u,seenStart+1).getString("agent_type")),"no remembered v3 function");
             u.failFirst=3;before=u.count.get();
             r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==400&&u.count.get()==before+3,"candidates bounded to one pass: "+r.status+" "+(u.count.get()-before));
@@ -639,7 +641,7 @@ public final class TraeGatewayHttpTest {
             u.mode="ok";u.failFirst=0;int before=u.count.get();int seenStart=u.seen.size();
             Result r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
             check(r.status==200&&u.count.get()==before+1,"an unknown catalog function is still served: "+r.status);
-            check(!wire(u,seenStart).has("function")&&"solo_agent_lite".equals(agent(u,seenStart).getString("agent_type")),"unknown v3 function is ignored");
+            check(!wire(u,seenStart).has("function")&&"solo_agent_remote".equals(agent(u,seenStart).getString("agent_type")),"unknown v3 function is ignored");
         }
         JSONObject blank=config(fallback);
         blank.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).getJSONObject("modelMeta").getJSONObject("fixture").put("function","");
@@ -667,7 +669,7 @@ public final class TraeGatewayHttpTest {
                     JSONObject request=agent(u,u.seen.size()-1);
                     String wireModel=name.endsWith("-max")?"ide-only__max":name+"__dev";
                     check(request.optString("model_name").equals(wireModel),"correct account model route: "+request);
-                    check("solo_agent_lite".equals(request.getString("agent_type"))&&(request.optInt("mode_type")==2)==name.endsWith("-max"),"v5 agent and max mode: "+request);
+                    check("solo_agent_remote".equals(request.getString("agent_type"))&&(request.optInt("mode_type")==2)==name.endsWith("-max"),"v5 agent and max mode: "+request);
                     checkTraeVersion(u.seenHeaders.get(u.seenHeaders.size()-1),TraeV5.IDE_VERSION,TraeV5.VERSION_CODE);
                 }
             }
@@ -686,6 +688,36 @@ public final class TraeGatewayHttpTest {
             u.mode="ok";
             TraeAuth.setFixtureBase(null);
         }
+    }
+
+    /** U002 (HTTP 403 / 4011) is agent-type specific: retry other agents on the same account, cool down only after all fail. */
+    static void u002Fallback(Path dir,Upstream u,Upstream fallback) throws Exception {
+        JSONObject rescued=config(fallback);
+        rescued.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).put("id","u002-remote-account");
+        try(Gateway g=new Gateway(rescued,Files.createDirectory(dir.resolve("u002-remote")),u)) {
+            u.mode="u002-remote";
+            int before=u.count.get(),seenStart=u.seen.size();
+            Result r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",true));
+            check(r.status==200&&r.body.contains("hello")&&r.body.contains("[DONE]"),"U002 on remote falls back to lite: "+r.status+" "+r.body);
+            check(u.count.get()==before+2,"U002 tries exactly two agents: "+(u.count.get()-before));
+            check("solo_agent_remote".equals(agent(u,seenStart).getString("agent_type"))&&"solo_agent_lite".equals(agent(u,seenStart+1).getString("agent_type")),"remote then lite on U002");
+            int next=u.count.get();
+            r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
+            check(r.status==200&&r.body.contains("hello")&&u.count.get()==next+2,"a rescued U002 leaves no account cooldown");
+            u.mode="ok";
+        }
+        JSONObject exhausted=config(fallback);
+        exhausted.getJSONArray("providers").getJSONObject(0).getJSONArray("accounts").getJSONObject(0).put("id","u002-all-account");
+        try(Gateway g=new Gateway(exhausted,Files.createDirectory(dir.resolve("u002-all")),u)) {
+            u.mode="u002-all";
+            int before=u.count.get();
+            Result r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
+            check(r.status==429&&u.count.get()==before+3,"all agents rejected with U002 then 429: "+r.status+" "+(u.count.get()-before));
+            r=post(g,"/v1/chat/completions",chat("trae-cn/fixture",false));
+            check(r.status==429&&u.count.get()==before+3,"all-U002 cooldown blocks repeat without network");
+            u.mode="ok";
+        }
+        System.out.println("Trae U002 agent fallback PASS");
     }
 
     static void checkTraeVersion(String headers,String version,String code) {
@@ -730,6 +762,7 @@ public final class TraeGatewayHttpTest {
                 failures(dir,u,fallback);
                 sessions(dir,u,fallback);
                 functions(dir,u,fallback);
+                u002Fallback(dir,u,fallback);
                 verdicts(dir,u,fallback);
                 cancel(dir,u,fallback);
                 ideCatalog(dir,u,fallback);

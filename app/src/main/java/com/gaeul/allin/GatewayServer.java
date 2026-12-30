@@ -24917,7 +24917,7 @@ public class GatewayServer extends NanoHTTPD {
 
     /**
      * Trae CN 唯一通道：POST /api/agent/v5/generate（X-Harness: true）。
-     * 按 agent_type 依次尝试；失败时按错误码处理：4011 记限流冷却并换号、4008/5900000 记额度耗尽并换号。
+     * 按 agent_type 依次尝试；失败时按错误码处理：U002 先在同账号换 agent_type、普通 4011 记限流冷却、4008/5900000 记额度耗尽并换号。
      * 注意：v5 的输入流是 TraeV5.EventStream（没重写 ready()，恒 false），
      * 所以 firstByte 预算必须传 0L（不做 reader.ready() 轮询），否则每次都会空等到超时。
      */
@@ -24990,6 +24990,10 @@ public class GatewayServer extends NanoHTTPD {
                 out.status=502; out.body="Trae v5 未返回可用结果"; out.ok=false;
                 out.response=errorResponse(502,out.body); return out;
             }
+            if("4011".equals(last.traeErrorCode) && last.switchAccount==false) {
+                markTraeRateLimit(last,selectedAccount,"4011");
+                last.response=traeErrorResponse(last,rejections);
+            }
             return last;
         } catch(Exception e) {
             out.status=502; out.body="Trae v5 请求失败"; out.ok=false;
@@ -25007,14 +25011,19 @@ public class GatewayServer extends NanoHTTPD {
 
     /** v5 失败时把错误码映射成 429 换号（4011 限流 / 4008、5900000 额度耗尽）。 */
     private Attempt traeV5Fail(Attempt out,String accountId,int status,String body,String code) {
-        out.ok=false; out.status=status; out.body=body;
+        out.ok=false; out.status=status; out.body=body; out.traeErrorCode=code==null?"":code;
         if("4011".equals(code)) {
-            out.status=429; out.body="Trae 上游拒绝请求（code 4011），按优先度换下一个账号";
-            out.accountExhausted=true;
-            markTraeRateLimit(out,accountId,code);
             UsageLedger.Row row=U_ROW.get();
-            if(row!=null && "access_rejected_u002".equals(row.failureReason))
-                out.body="Trae 上游访问被拒（HTTP "+row.upstreamHttpStatus+"，code 4011，U002）";
+            boolean u002=row!=null && "access_rejected_u002".equals(row.failureReason);
+            if(u002) {
+                // U002 is tied to the agent_type, not the account: try remaining agents on the same account first.
+                out.status=429; out.body="Trae 上游访问被拒（HTTP "+row.upstreamHttpStatus+"，code 4011，U002），同账号尝试其它通道";
+                out.switchAccount=false;
+            } else {
+                out.status=429; out.body="Trae 上游拒绝请求（code 4011），按优先度换下一个账号";
+                out.accountExhausted=true;
+                markTraeRateLimit(out,accountId,code);
+            }
         } else if("4008".equals(code)) {
             out.accountExhausted=true;
             markTraeCreditLimit(out,accountId,true);
@@ -25550,6 +25559,7 @@ public class GatewayServer extends NanoHTTPD {
         boolean protocolFailure; // A received but unusable response must never trigger automatic fallback.
         /** 尚未产出任何语义流内容时的明确拒绝/首包前失败：换下一个 agent_type 不会重放已产出内容。 */
         boolean agentTypeRetryable;
+        String traeErrorCode="";
         UpstreamFailure failure;
         Response response;
         int status;

@@ -38,7 +38,6 @@ public final class TraeV5 {
     static final String VERSION_CODE = "20261216";
     static final String MCP_SERVER = "codex";
     static final String MCP_PREFIX = "mcp_codex_";
-    private static final String[] REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash"};
 
     private TraeV5() {}
 
@@ -92,8 +91,8 @@ public final class TraeV5 {
     }
 
     static String agentType(String modelKey) {
-        for (String m : REMOTE_AGENT_MODELS) if (m.equals(modelKey)) return "solo_agent_remote";
-        return "solo_agent_lite";
+        // Upstream currently rejects solo_agent_lite with HTTP 403 / 4011 U002 across models.
+        return "solo_agent_remote";
     }
 
     static String effortOf(JSONObject payload) {

@@ -153,7 +153,7 @@ public final class TraeMaxUsageGatewayHttpTest {
                 check(("Cloud-IDE-JWT "+TOKEN).equals(upstream.authorization),"Trae account authorization header");
                 JSONObject wire=new JSONObject(upstream.requestBody);
                 JSONObject agent=wire.getJSONObject("run_context").getJSONObject("agent");
-                check("solo_agent_lite".equals(agent.getString("agent_type")),"Max agent for fixture");
+                check("solo_agent_remote".equals(agent.getString("agent_type")),"Max agent for fixture");
                 check("fixture".equals(agent.getString("config_name")),"Max uses its base config name");
                 check("fixture__max".equals(agent.getString("model_name")),"Max keeps the upstream variant name");
                 check(agent.getInt("mode_type")==2,"Max mode enabled");
@@ -233,10 +233,13 @@ public final class TraeMaxUsageGatewayHttpTest {
                         .put("messages",new JSONArray().put(new JSONObject().put("role","user").put("content","hello")));
                 Result result=http(gateway,"/v1/chat/completions","POST",request);
                 String recent=UsageLedger.recentRequests(3).toString();
-                check(result.status==429 && upstream.calls.get()==1 && recent.contains("\"upstreamStatus\":"+upstream.rejectStatus)
-                    && recent.contains("\"upstreamErrorCode\":\"4011\"") && recent.contains("\"physicalSends\":1")
+                int expectedCalls=upstream.rejectStatus==429?1:3;
+                check(result.status==429 && upstream.calls.get()==expectedCalls && recent.contains("\"upstreamStatus\":"+upstream.rejectStatus)
+                    && recent.contains("\"upstreamErrorCode\":\"4011\"") && recent.contains("\"physicalSends\":"+expectedCalls)
                     && recent.contains("access_rejected_u002")== (upstream.rejectStatus!=429)
                     && !recent.contains("private-fixture-text") && !result.body.contains("private-fixture-text"),result.status+" "+recent);
+                Result blocked=http(gateway,"/v1/chat/completions","POST",request);
+                check(blocked.status==429 && upstream.calls.get()==expectedCalls,"4011 cooldown blocks repeat without network: "+blocked.status);
                 System.out.println("v5 evidence OK "+args[0]);
             }
         }
