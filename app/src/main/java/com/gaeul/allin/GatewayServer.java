@@ -15168,6 +15168,7 @@ public class GatewayServer extends NanoHTTPD {
             private boolean choicesComplete() { return sawFinish && finishedChoices.containsAll(seenChoices); }
             private boolean sawError = false;
             private boolean downstreamCancelled;
+            private boolean earlyClientCloseAfterTerminal;
             private boolean clientClose() {
                 return affinityRequest==null || (affinityRequest.remainingMillis()>0
                         && !"deadline".equals(affinityRequest.cancelReason()));
@@ -15185,6 +15186,16 @@ public class GatewayServer extends NanoHTTPD {
                 if (uRow == null || uCommitted[0] || (writeStarted && !deliveryConfirmed)
                         || (!readComplete && !sawError && !closed)
                         || (awaitDelivery && !deliveryConfirmed && !sawError)) return;
+                if (downstreamCancelled && !awaitDelivery && streamCause == null && streamErrorDetail == null
+                        && (sawDone || choicesComplete())
+                        && isClientSideWriteDrop(fi.iki.elonen.AllInTrackedResponse.lastWriteError())) {
+                    // 客户端拿到完整 finish_reason / [DONE] 后提前断开（如去执行工具调用），
+                    // 回复已完整送达，按正常完成记账；非 gift 最终写入失败仍保留原逻辑。
+                    earlyClientCloseAfterTerminal = true;
+                    readComplete = true;
+                    downstreamCancelled = false;
+                    sawError = false;
+                }
                 uCommitted[0]=true; uRow.ms=System.currentTimeMillis()-uStart; uRow.status=sawError?(downstreamCancelled?499:(terminalRateLimited?429:502)):200;
                 if (!uRow.upstreamSseObserved && uRow.sseTerminal == null) {
                     recordRowSseTerminal(uRow, readComplete && (sawDone || choicesComplete()));
@@ -15247,7 +15258,7 @@ public class GatewayServer extends NanoHTTPD {
                     logGatewayFailureSummary(uRow);
                 } else {
                     if (uRow.bridgeStatus.isEmpty()) uRow.bridgeStatus = "ok";
-                    uRow.deliveryStatus = (deliveryConfirmed && deliverySucceeded) ? "delivered" : "unknown";
+                    uRow.deliveryStatus = (earlyClientCloseAfterTerminal || (deliveryConfirmed && deliverySucceeded)) ? "delivered" : "unknown";
                     logGatewayOutcomeSummary(uRow);
                 }
                 if(downstreamCancelled)uRow.failureKind="cancelled";
@@ -15612,6 +15623,18 @@ public class GatewayServer extends NanoHTTPD {
         addCorsHeaders(resp);
         applyGuardHeaders(resp, guardResult);
         return resp;
+    }
+
+    /**
+     * 下游写失败是否属于「客户端主动断开」：Broken pipe / Connection reset / SSL 断连等
+     * 对端关闭信号，才允许把已见终态的流按正常完成记账；其它写失败（如本地 flush 失败）
+     * 仍按写入失败记账，不掩盖交付不确定性。
+     */
+    private static boolean isClientSideWriteDrop(Throwable writeError) {
+        if (writeError == null) return true;
+        if (writeError instanceof java.net.SocketException || writeError instanceof javax.net.ssl.SSLException) return true;
+        String message = String.valueOf(writeError.getMessage()).toLowerCase(java.util.Locale.ROOT);
+        return message.contains("broken pipe") || message.contains("connection reset");
     }
 
     /** 合并当前 guard 配置与前端提交的局部修改 */

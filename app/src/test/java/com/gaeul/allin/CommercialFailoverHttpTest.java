@@ -30,6 +30,8 @@ public final class CommercialFailoverHttpTest {
         final List<String> models = Collections.synchronizedList(new ArrayList<>());
         volatile Throwable failure; volatile Socket active;
         volatile boolean cancelStream;
+        volatile boolean finishThenHold;
+        final CountDownLatch finishSent = new CountDownLatch(1);
         final CountDownLatch streamDisconnected = new CountDownLatch(1);
         Upstream(Script script) throws Exception {
             this.script=script; socket=new ServerSocket(0,16,InetAddress.getByName("127.0.0.1")); socket.setSoTimeout(500);
@@ -60,6 +62,18 @@ public final class CommercialFailoverHttpTest {
                             // Keep the stream unfinished until the client resets its connection.
                             // The bound prevents a broken cancellation implementation hanging the test.
                             for (int i=0;i<1000;i++) { out.write(chunk); out.flush(); Thread.sleep(10); }
+                        } catch (IOException disconnected) { streamDisconnected.countDown(); }
+                        continue;
+                    }
+                    if (finishThenHold) {
+                        out.write(("data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_f\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]}}]}\n\n"
+                                + "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n").getBytes(StandardCharsets.UTF_8));
+                        out.flush(); finishSent.countDown();
+                        try {
+                            for (int i=0;i<500;i++) {
+                                out.write("data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n".getBytes(StandardCharsets.UTF_8));
+                                out.flush(); Thread.sleep(10);
+                            }
                         } catch (IOException disconnected) { streamDisconnected.countDown(); }
                         continue;
                     }
@@ -120,6 +134,19 @@ public final class CommercialFailoverHttpTest {
             out.write(("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fixture-auth\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+bytes.length+"\r\n\r\n").getBytes(StandardCharsets.UTF_8)); out.write(bytes); out.flush();
             InputStream in=socket.getInputStream(); ByteArrayOutputStream got=new ByteArrayOutputStream(); byte[] buffer=new byte[1024];
             while(!got.toString("UTF-8").contains("chat.completion.chunk")) { int n=in.read(buffer); check(n>0,"cancel initial frame"); got.write(buffer,0,n); }
+            socket.setSoLinger(true,0);
+        }
+    }
+    private static void cancelAfterTerminal(Gateway g, JSONObject cfg, Upstream u) throws Exception {
+        JSONObject body=new JSONObject().put("model",model(cfg,false)).put("stream",true)
+                .put("messages",new JSONArray().put(new JSONObject().put("role","user").put("content","hello")));
+        byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);
+        try(Socket socket=new Socket("127.0.0.1",g.getListeningPort())) {
+            socket.setSoTimeout(10000); OutputStream out=socket.getOutputStream();
+            out.write(("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer fixture-auth\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+bytes.length+"\r\n\r\n").getBytes(StandardCharsets.UTF_8)); out.write(bytes); out.flush();
+            InputStream in=socket.getInputStream(); ByteArrayOutputStream got=new ByteArrayOutputStream(); byte[] buffer=new byte[1024];
+            while(!got.toString("UTF-8").contains("\"finish_reason\":\"tool_calls\"")) { int n=in.read(buffer); check(n>0,"terminal frame received before close"); got.write(buffer,0,n); }
+            check(u.finishSent.await(5,TimeUnit.SECONDS),"upstream terminal emitted");
             socket.setSoLinger(true,0);
         }
     }
@@ -216,6 +243,19 @@ public final class CommercialFailoverHttpTest {
                 check(rows.size()==1,"cancellation exactly one ledger row");
                 UsageLedger.Row row=rows.get(0);
                 check(row.terminal && row.attempt==1 && row.tries==1 && row.status==499 && row.failed(),"client cancellation terminal 499");
+            }
+        }
+        rows.clear(); try(Upstream u=new Upstream((i,k,m)->new Reply(200,"",false,true,0))) {
+            u.finishThenHold=true;
+            JSONObject cfg=config(u,"openai",keys(),options(),false); try(Gateway g=new Gateway(cfg)) {
+                cancelAfterTerminal(g,cfg,u);
+                check(u.streamDisconnected.await(10,TimeUnit.SECONDS),"upstream released after post-terminal client close");
+                idle(g);
+                long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+                while(rows.isEmpty() && System.nanoTime()<deadline) Thread.yield();
+                check(rows.size()==1,"post-terminal close produces one row");
+                UsageLedger.Row row=rows.get(0);
+                check(row.terminal && row.status==200 && !row.failed(),"client close after complete tool_calls finish is 200, got "+row.status+" err="+row.err);
             }
         }
     }

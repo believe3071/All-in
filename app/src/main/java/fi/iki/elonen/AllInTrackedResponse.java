@@ -12,6 +12,9 @@ public final class AllInTrackedResponse extends NanoHTTPD.Response {
     private final DeliveryObserver observer;
     private final Runnable completed;
     private final AtomicBoolean released = new AtomicBoolean();
+    /** 最近一次 send 线程捕获的下游写异常；recordUsage 用它区分「客户端断开」与「真实写失败」。 */
+    private static final ThreadLocal<Throwable> LAST_WRITE_ERROR = new ThreadLocal<>();
+    public static Throwable lastWriteError() { return LAST_WRITE_ERROR.get(); }
     public AllInTrackedResponse(NanoHTTPD.Response delegate, Runnable completed) {
         this(delegate,completed,null);
     }
@@ -26,6 +29,7 @@ public final class AllInTrackedResponse extends NanoHTTPD.Response {
     public interface WriteCompletion { default void onWriteStart() {} void onWriteComplete(boolean success); }
     @Override protected void send(final OutputStream output) {
         final boolean[] writeFailed = {false};
+        final Throwable[] writeErrorRef = {null};
         boolean returned = false;
         OutputStream checked = new OutputStream() {
             int headerMatch; boolean headersDone;
@@ -39,13 +43,13 @@ public final class AllInTrackedResponse extends NanoHTTPD.Response {
                 }
             }
             @Override public void write(int b) throws IOException {
-                try { output.write(b); observed(new byte[]{(byte)b},0,1); } catch (IOException e) { writeFailed[0] = true; if(observer!=null) observer.failed(); throw e; }
+                try { output.write(b); observed(new byte[]{(byte)b},0,1); } catch (IOException e) { writeFailed[0] = true; writeErrorRef[0] = e; if(observer!=null) observer.failed(); throw e; }
             }
             @Override public void write(byte[] b, int off, int len) throws IOException {
-                try { output.write(b, off, len); observed(b,off,len); } catch (IOException e) { writeFailed[0] = true; if(observer!=null) observer.failed(); throw e; }
+                try { output.write(b, off, len); observed(b,off,len); } catch (IOException e) { writeFailed[0] = true; writeErrorRef[0] = e; if(observer!=null) observer.failed(); throw e; }
             }
             @Override public void flush() throws IOException {
-                try { output.flush(); } catch (IOException e) { writeFailed[0] = true; if(observer!=null) observer.failed(); throw e; }
+                try { output.flush(); } catch (IOException e) { writeFailed[0] = true; writeErrorRef[0] = e; if(observer!=null) observer.failed(); throw e; }
             }
         };
         try {
@@ -54,10 +58,12 @@ public final class AllInTrackedResponse extends NanoHTTPD.Response {
             delegate.send(checked); returned = true;
         }
         finally {
+            Throwable writeError = writeFailed[0] ? writeErrorRef[0] : null;
+            LAST_WRITE_ERROR.set(writeError);
             try {
                 InputStream body = delegate.getData();
                 if (body instanceof WriteCompletion) ((WriteCompletion) body).onWriteComplete(returned && !writeFailed[0]);
-            } finally { try { delegate.close(); } catch (IOException ignored) { } finally { release(); } }
+            } finally { LAST_WRITE_ERROR.remove(); try { delegate.close(); } catch (IOException ignored) { } finally { release(); } }
         }
     }
     @Override public void close() throws IOException {
