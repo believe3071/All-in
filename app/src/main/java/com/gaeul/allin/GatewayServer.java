@@ -25187,6 +25187,18 @@ public class GatewayServer extends NanoHTTPD {
                 .put("modelsCount", targetProv.optJSONArray("models") == null ? 0 : targetProv.optJSONArray("models").length());
     }
 
+    private static final long[] DOUBAO_VERIFY_RETRY_DELAYS_MS = { 800L, 1500L, 3000L };
+    private volatile long[] doubaoVerifyRetryDelaysForTests = null;
+
+    private long[] doubaoVerifyRetryDelays() {
+        long[] t = doubaoVerifyRetryDelaysForTests;
+        return t != null ? t : DOUBAO_VERIFY_RETRY_DELAYS_MS;
+    }
+
+    void setDoubaoVerifyRetryDelaysForTests(long[] delaysMs) {
+        doubaoVerifyRetryDelaysForTests = delaysMs == null ? null : delaysMs.clone();
+    }
+
     private Attempt forwardDoubaoWork(RouteTarget target, JSONObject payload, boolean clientWantsStream,
                                       String requestedModel, PrivacyMasker.Session maskSession,
                                       ContextGuard.Result guardResult) {
@@ -25229,16 +25241,17 @@ public class GatewayServer extends NanoHTTPD {
             DoubaoWorkProtocol.Prepared prepared = DoubaoWorkProtocol.prepareRequest(payload, target.upstreamModel);
             long left = DoubaoWorkAuth.challengeLeft(accountKey);
             if (left > 0) {
-                DoubaoWorkAuth.callWithCookieObserver(
-                        cookies -> absorbDoubaoSetCookies(account, cookies),
-                        () -> { DoubaoWorkAuth.probeChallengeIfDue(account, accountKey, factory, origin, request); return null; });
-                left = DoubaoWorkAuth.challengeLeft(accountKey);
-            }
-            if (left > 0) {
-                long minutes = Math.max(1L, (left + 59_999L) / 60_000L);
-                throw new DoubaoWorkAuth.Failure(403, "captcha_required",
-                        "豆包风控冷却中（约 " + minutes + " 分钟后自动恢复）。请打开 https://www.doubao.com/chat/ 手动发一句话过掉验证",
-                        false, true, 710022004L);
+                // 纯计时 30 秒短冷却：不用 launch 接口探测提前清冷却，避免清完立刻又撞上游验证。
+                long seconds = Math.max(1L, (left + 999L) / 1000L);
+                String coolMsg = "豆包临时验证冷却中（约 " + seconds + " 秒后自动恢复），本次未发上游请求";
+                out.ok = false; out.status = 429; out.stopFallback = false; out.sent = false; out.localRejection = false;
+                out.body = coolMsg;
+                out.retryAfter = Long.toString(seconds);
+                Response coolResp = errorResponseWithDetail(429, new JSONObject()
+                        .put("message", coolMsg).put("type", "verification_required").put("code", "verification_required"));
+                coolResp.addHeader("Retry-After", out.retryAfter);
+                out.response = coolResp;
+                return out;
             }
 
             Map<String, DoubaoWorkModels.Entry> catalog = doubaoWorkCatalogFor(target);
@@ -25257,122 +25270,154 @@ public class GatewayServer extends NanoHTTPD {
 
             final UsageLedger.Row ledgerRow = U_ROW.get();
             final JSONObject accSnapshot = new JSONObject(account.toString());
-            // The shared gateway credential cannot identify which client owns a conversation.
-            final DoubaoWorkContext.Turn turn = doubaoWorkContext().begin(accountKey, "", "", prepared, selected,
-                    id -> DoubaoWorkAuth.withCookieObserver(
-                            cookies -> absorbDoubaoSetCookies(accSnapshot, cookies),
-                            () -> DoubaoWorkAuth.deleteConversationOnWorker(accSnapshot, id, factory, origin)));
-            JSONObject upstream = DoubaoWorkProtocol.upstreamBody(account.optString("botId", ""), prepared, selected, attachments, turn.reuse);
-            if (ledgerRow != null) { ledgerRow.outboundAt = System.currentTimeMillis(); ledgerRow.ep = "doubao-work"; }
+            // 传入非空会话作用域启用远端会话复用，避免每轮建完秒删触发 shark_admin；历史哈希严格隔离不同上下文。
+            String sessionHint = request.explicitSession == null ? "" : request.explicitSession.trim();
+            final String doubaoCredScope = accountKey;
+            final String doubaoClientScope = (request.authScope == null ? "" : request.authScope)
+                    + "|" + (sessionHint.isEmpty() ? "history" : sessionHint);
+            final long[] verifyDelays = doubaoVerifyRetryDelays();
 
-            int httpCode;
-            String contentType;
-            InputStream rawStream;
-            java.util.List<String> responseSetCookies = null;
-            synchronized (DoubaoWorkAuth.accountLock(accountKey)) {
-                request.check();
-                String url = DoubaoWorkAuth.buildUrl(account, "/chat/completion", null, origin);
-                if (doubaoWorkFactoryForTests != null) {
-                    conn = factory.open(url);
-                } else {
-                    URL targetUrl = new URL(url);
-                    conn = new HeldHttpConnection(targetUrl, request.network.httpProxy(targetUrl), request);
-                }
-                conn.setInstanceFollowRedirects(false);
-                conn.setRequestMethod("POST");
-                conn.setDoOutput(true);
-                conn.setConnectTimeout(60000);
-                conn.setReadTimeout(90000);
-                DoubaoWorkAuth.applyStandardHeaders(conn, account, "text/event-stream");
-                byte[] bytes = upstream.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                conn.setFixedLengthStreamingMode(bytes.length);
-                request.attach(conn);
-                ticket.markSent();
-                out.sent = true;
-                recordCallDispatched(ledgerRow, target.upstreamModel, 1);
-                try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
-                httpCode = conn.getResponseCode();
-                if (httpCode >= 200 && httpCode < 300) {
-                    responseSetCookies = DoubaoWorkAuth.extractSetCookies(conn);
-                }
-                contentType = conn.getContentType() == null ? "" : conn.getContentType().toLowerCase(Locale.ROOT);
-                rawStream = DoubaoWorkAuth.maybeGunzip(conn, httpCode >= 400 ? conn.getErrorStream() : conn.getInputStream());
-            }
-            if (responseSetCookies != null && !responseSetCookies.isEmpty()) {
-                absorbDoubaoSetCookies(account, responseSetCookies);
-            }
+            for (int verifyRetry = 0; ; verifyRetry++) {
+                final DoubaoWorkContext.Turn turn = doubaoWorkContext().begin(accountKey, doubaoCredScope, doubaoClientScope, prepared, selected,
+                        id -> DoubaoWorkAuth.withCookieObserver(
+                                cookies -> absorbDoubaoSetCookies(accSnapshot, cookies),
+                                () -> DoubaoWorkAuth.deleteConversationOnWorker(accSnapshot, id, factory, origin)));
+                JSONObject upstream = DoubaoWorkProtocol.upstreamBody(account.optString("botId", ""), prepared, selected, attachments, turn.reuse);
+                if (ledgerRow != null) { ledgerRow.outboundAt = System.currentTimeMillis(); ledgerRow.ep = "doubao-work"; }
 
-            if (httpCode < 200 || httpCode >= 300 || !contentType.contains("text/event-stream")) {
-                String errText = DoubaoWorkAuth.readText(rawStream, 65536);
-                JSONObject errJson = null;
-                try { errJson = new JSONObject(errText); } catch (Exception ignored) { }
-                throw DoubaoWorkAuth.mapUpstreamError(
-                        errJson != null ? errJson : new JSONObject().put("message", errText.isEmpty() ? ("HTTP " + httpCode) : errText),
-                        httpCode, account);
-            }
-
-            final HttpURLConnection heldConn = conn;
-            String localConversationId = upstream.getJSONObject("client_meta").getString("local_conversation_id");
-            live = new DoubaoWorkStream(rawStream, prepared, requestedModel, request,
-                    u -> absorbUsage(ledgerRow, u),
-                    (cid, completedCleanly, captchaHit, assistant) -> {
-                        if (captchaHit) DoubaoWorkAuth.noteChallenge(accountKey, DoubaoWorkAuth.CHALLENGE_COOLDOWN_MS);
-                        request.detach(heldConn);
-                        try { heldConn.disconnect(); } catch (Throwable ignored) { }
-                        turn.finish(cid, completedCleanly && !captchaHit, assistant);
-                    }, -1, localConversationId, turn.reuse == null ? null : turn.reuse.conversationId).withAccount(account);
-            live.prime();
-            streamStarted = true;
-
-            if (clientWantsStream) {
-                live.streamQuotaErrors();
-                RequestDiagnostics.handoff(ledgerRow);
-                Response response = wantsAnthropicOut()
-                        ? streamForwardAnthropicResponse(live, requestedModel, maskSession, guardResult, null)
-                        : streamForwardResponse(live, maskSession, guardResult, null, out.modelRef);
-                final DoubaoWorkStream heldStream = live;
-                final OutboundLimiter.Ticket heldTicket = ticket;
-                final java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
-                Runnable release = () -> {
-                    if (released.compareAndSet(false, true)) {
-                        try { heldStream.close(); } catch (Throwable ignored) {}
-                        heldTicket.close();
-                        if (owns) request.close();
+                try {
+                    int httpCode;
+                    String contentType;
+                    InputStream rawStream;
+                    java.util.List<String> responseSetCookies = null;
+                    synchronized (DoubaoWorkAuth.accountLock(accountKey)) {
+                        request.check();
+                        String url = DoubaoWorkAuth.buildUrl(account, "/chat/completion", null, origin);
+                        if (doubaoWorkFactoryForTests != null) {
+                            conn = factory.open(url);
+                        } else {
+                            URL targetUrl = new URL(url);
+                            conn = new HeldHttpConnection(targetUrl, request.network.httpProxy(targetUrl), request);
+                        }
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setRequestMethod("POST");
+                        conn.setDoOutput(true);
+                        conn.setConnectTimeout(60000);
+                        conn.setReadTimeout(90000);
+                        DoubaoWorkAuth.applyStandardHeaders(conn, account, "text/event-stream");
+                        byte[] bytes = upstream.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        conn.setFixedLengthStreamingMode(bytes.length);
+                        request.attach(conn);
+                        ticket.markSent();
+                        out.sent = true;
+                        recordCallDispatched(ledgerRow, target.upstreamModel, 1);
+                        try (OutputStream os = conn.getOutputStream()) { os.write(bytes); }
+                        httpCode = conn.getResponseCode();
+                        if (httpCode >= 200 && httpCode < 300) {
+                            responseSetCookies = DoubaoWorkAuth.extractSetCookies(conn);
+                        }
+                        contentType = conn.getContentType() == null ? "" : conn.getContentType().toLowerCase(Locale.ROOT);
+                        rawStream = DoubaoWorkAuth.maybeGunzip(conn, httpCode >= 400 ? conn.getErrorStream() : conn.getInputStream());
                     }
-                };
-                request.onClose(release);
-                response.setData(new OutboundStream(response.getData(), release, request));
-                response.addHeader("X-All-In-Stream-Mode", prepared.toolsEnabled || prepared.structured ? "smart_tool_bridge" : "incremental");
-                response.addHeader("X-Magpie-Served-By", out.modelRef);
-                out.response = response;
-                out.ok = true;
-                out.status = 200;
-                transferred = true;
-                return out;
-            }
+                    if (responseSetCookies != null && !responseSetCookies.isEmpty()) {
+                        absorbDoubaoSetCookies(account, responseSetCookies);
+                    }
 
-            JSONObject body;
-            try (DoubaoWorkStream closable = live) {
-                live = null;
-                body = closable.aggregate();
+                    if (httpCode < 200 || httpCode >= 300 || !contentType.contains("text/event-stream")) {
+                        String errText = DoubaoWorkAuth.readText(rawStream, 65536);
+                        JSONObject errJson = null;
+                        try { errJson = new JSONObject(errText); } catch (Exception ignored) { }
+                        throw DoubaoWorkAuth.mapUpstreamError(
+                                errJson != null ? errJson : new JSONObject().put("message", errText.isEmpty() ? ("HTTP " + httpCode) : errText),
+                                httpCode, account);
+                    }
+
+                    final HttpURLConnection heldConn = conn;
+                    String localConversationId = upstream.getJSONObject("client_meta").getString("local_conversation_id");
+                    live = new DoubaoWorkStream(rawStream, prepared, requestedModel, request,
+                            u -> absorbUsage(ledgerRow, u),
+                            (cid, completedCleanly, captchaHit, assistant) -> {
+                                if (captchaHit) DoubaoWorkAuth.noteChallenge(accountKey, DoubaoWorkAuth.CHALLENGE_COOLDOWN_MS);
+                                request.detach(heldConn);
+                                try { heldConn.disconnect(); } catch (Throwable ignored) { }
+                                turn.finish(cid, completedCleanly && !captchaHit, assistant);
+                            }, -1, localConversationId, turn.reuse == null ? null : turn.reuse.conversationId).withAccount(account);
+                    live.prime();
+                    streamStarted = true;
+                    // 上游已受理（SSE_ACK 已通过 prime）：清掉残留的验证冷却计时。
+                    DoubaoWorkAuth.clearChallenge(accountKey);
+
+                    if (clientWantsStream) {
+                        live.streamQuotaErrors();
+                        RequestDiagnostics.handoff(ledgerRow);
+                        Response response = wantsAnthropicOut()
+                                ? streamForwardAnthropicResponse(live, requestedModel, maskSession, guardResult, null)
+                                : streamForwardResponse(live, maskSession, guardResult, null, out.modelRef);
+                        final DoubaoWorkStream heldStream = live;
+                        final OutboundLimiter.Ticket heldTicket = ticket;
+                        final java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean();
+                        Runnable release = () -> {
+                            if (released.compareAndSet(false, true)) {
+                                try { heldStream.close(); } catch (Throwable ignored) {}
+                                heldTicket.close();
+                                if (owns) request.close();
+                            }
+                        };
+                        request.onClose(release);
+                        response.setData(new OutboundStream(response.getData(), release, request));
+                        response.addHeader("X-All-In-Stream-Mode", prepared.toolsEnabled || prepared.structured ? "smart_tool_bridge" : "incremental");
+                        response.addHeader("X-Magpie-Served-By", out.modelRef);
+                        out.response = response;
+                        out.ok = true;
+                        out.status = 200;
+                        transferred = true;
+                        return out;
+                    }
+
+                    JSONObject body;
+                    try (DoubaoWorkStream closable = live) {
+                        live = null;
+                        body = closable.aggregate();
+                    }
+                    unmaskJson(body, maskSession);
+                    JSONObject firstChoice = body.optJSONArray("choices") == null ? null : body.optJSONArray("choices").optJSONObject(0);
+                    JSONObject msgObj = firstChoice == null ? null : firstChoice.optJSONObject("message");
+                    if (msgObj != null) {
+                        out.textOut = msgObj.isNull("content") ? "" : msgObj.optString("content", "");
+                        out.reasoningOut = msgObj.optString("reasoning_content", "");
+                    }
+                    absorbUsage(ledgerRow, body.optJSONObject("usage"));
+                    String finalJson = toAnthropicBodyIfNeeded(body.toString(), requestedModel);
+                    Response resp = newFixedLengthResponse(Status.OK, "application/json; charset=UTF-8", finalJson);
+                    addCorsHeaders(resp);
+                    applyGuardHeaders(resp, guardResult);
+                    resp.addHeader("X-Magpie-Served-By", out.modelRef);
+                    out.response = resp;
+                    out.ok = true;
+                    out.status = 200;
+                    return out;
+                } catch (DoubaoWorkAuth.Failure f) {
+                    if (live != null) { try { live.close(); } catch (Throwable ignored) {} live = null; }
+                    else if (conn != null) { request.detach(conn); try { conn.disconnect(); } catch (Throwable ignored) {} }
+                    conn = null;
+                    // 仅在尚未向下游输出任何内容且上游明确验证拒绝时做静默短间隔重试（对齐官方客户端处理）。
+                    if (f.captchaRequired && !streamStarted && verifyRetry < verifyDelays.length && request.mayContinueAfterRejection()) {
+                        long delay = Math.max(0L, verifyDelays[verifyRetry]);
+                        if (request.remainingMillis() > delay + 1500L) {
+                            try {
+                                if (delay > 0L) request.awaitMillis(delay);
+                                continue;
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw f;
+                            } catch (IOException cancelled) {
+                                throw f;
+                            }
+                        }
+                    }
+                    throw f;
+                }
             }
-            unmaskJson(body, maskSession);
-            JSONObject firstChoice = body.optJSONArray("choices") == null ? null : body.optJSONArray("choices").optJSONObject(0);
-            JSONObject msgObj = firstChoice == null ? null : firstChoice.optJSONObject("message");
-            if (msgObj != null) {
-                out.textOut = msgObj.isNull("content") ? "" : msgObj.optString("content", "");
-                out.reasoningOut = msgObj.optString("reasoning_content", "");
-            }
-            absorbUsage(ledgerRow, body.optJSONObject("usage"));
-            String finalJson = toAnthropicBodyIfNeeded(body.toString(), requestedModel);
-            Response resp = newFixedLengthResponse(Status.OK, "application/json; charset=UTF-8", finalJson);
-            addCorsHeaders(resp);
-            applyGuardHeaders(resp, guardResult);
-            resp.addHeader("X-Magpie-Served-By", out.modelRef);
-            out.response = resp;
-            out.ok = true;
-            out.status = 200;
-            return out;
         } catch (Throwable e) {
             if (e instanceof OutboundRejected) {
                 OutboundRejected rejected = (OutboundRejected) e;
@@ -25387,20 +25432,30 @@ public class GatewayServer extends NanoHTTPD {
             }
             if (e instanceof DoubaoWorkAuth.Failure) {
                 DoubaoWorkAuth.Failure f = (DoubaoWorkAuth.Failure) e;
+                boolean retryableVerify = f.captchaRequired && !streamStarted;
                 if (f.captchaRequired) DoubaoWorkAuth.noteChallenge(accountKey, DoubaoWorkAuth.CHALLENGE_COOLDOWN_MS);
                 String safeMsg = scrubUpstreamSecrets(DoubaoWorkAuth.scrubSecrets(f.getMessage(), account), target);
+                String errCode = f.code;
+                if (retryableVerify) {
+                    errCode = "verification_required";
+                    safeMsg = "豆包上游安全验证临时拦截，已自动重试仍受限（请稍后重试或切换其它模型通道）";
+                }
                 out.ok = false;
-                out.status = f.status;
+                out.status = retryableVerify ? 429 : f.status;
                 out.body = safeMsg;
-                // 登录失效（HTTP 401 / 710012000 / 710012001）且尚未进入流式输出时允许同池切号；流式已开始或 400/403/429/5xx 保持单次不重放
-                out.stopFallback = (out.sent && (!f.signInExpired || streamStarted)) || f.status == 400;
-                out.localRejection = !out.sent && (f.status == 400 || f.captchaRequired);
+                // 验证类拦截在流前已内部重试过，允许路由组切到下一目标；流式已开始后仍不重放。
+                out.stopFallback = !retryableVerify && ((out.sent && (!f.signInExpired || streamStarted)) || f.status == 400);
+                out.localRejection = !retryableVerify && !out.sent && (f.status == 400 || f.captchaRequired);
                 out.transportKind = "http_rejection";
                 out.doubaoQuotaExhausted = DoubaoWorkStream.QUOTA_EXHAUSTED.equals(f.code);
-                recordCallReply(U_ROW.get(), f.status, f.status == 429 && !out.doubaoQuotaExhausted ? "60" : null, null);
+                if (retryableVerify) out.retryAfter = Long.toString(Math.max(1L, DoubaoWorkAuth.challengeLeft(accountKey) / 1000L));
+                recordCallReply(U_ROW.get(), out.status, out.retryAfter != null ? out.retryAfter
+                        : (f.status == 429 && !out.doubaoQuotaExhausted ? "60" : null), null);
                 recordRowFailureMeta(U_ROW.get(), out.sent ? "await_response_headers" : "request_preparation", out.transportKind);
-                out.response = errorResponseWithDetail(f.status,
-                        new JSONObject().put("message", safeMsg).put("type", f.code).put("code", f.code));
+                Response resp = errorResponseWithDetail(out.status,
+                        new JSONObject().put("message", safeMsg).put("type", errCode).put("code", errCode));
+                if (out.retryAfter != null) resp.addHeader("Retry-After", out.retryAfter);
+                out.response = resp;
                 return out;
             }
             out.ok = false;

@@ -677,6 +677,12 @@ public final class DoubaoWorkStream extends InputStream {
                         .put("message", message)
                         .put("finish_reason", finish)));
         if (finalUsage != null) result.put("usage", finalUsage);
+        // 非流式聚合完成后同样回填助手消息与 drained，让健康会话可被 DoubaoWorkContext 缓存复用。
+        JSONObject cacheAssistant = new JSONObject().put("role", "assistant")
+                .put("content", message.opt("content"));
+        if (message.has("tool_calls")) cacheAssistant.put("tool_calls", message.getJSONArray("tool_calls"));
+        finalAssistant = cacheAssistant;
+        drained = true;
         return result;
     }
 

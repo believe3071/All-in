@@ -24,6 +24,7 @@ public final class DoubaoWorkGatewayHttpTest {
         final ServerSocket server;
         final Thread thread;
         volatile String chatMode = "normal";
+    final java.util.concurrent.atomic.AtomicInteger captchaOnceLeft = new java.util.concurrent.atomic.AtomicInteger();
         volatile int authStatus = 200;
         final AtomicInteger upstreamCalls = new AtomicInteger();
         final AtomicInteger chatCalls = new AtomicInteger();
@@ -160,6 +161,15 @@ public final class DoubaoWorkGatewayHttpTest {
                     }
                     String m = chatMode;
                     String localId = new JSONObject(body).getJSONObject("client_meta").getString("local_conversation_id");
+                    if (captchaOnceLeft.get() > 0) {
+                        captchaOnceLeft.decrementAndGet();
+                        writeResp(out, 403, "application/json", "{\"code\":710022004,\"msg\":\"rate limited\",\"extra\":{\"decision\":\"{\\\"code\\\":\\\"10000\\\",\\\"from\\\":\\\"shark_admin\\\",\\\"type\\\":\\\"verify\\\",\\\"subtype\\\":\\\"semantic_reasoning\\\"}\"}}");
+                        return;
+                    }
+                    if ("captcha_403".equals(m)) {
+                        writeResp(out, 403, "application/json", "{\"code\":710022004,\"msg\":\"rate limited\",\"extra\":{\"decision\":\"{\\\"code\\\":\\\"10000\\\",\\\"from\\\":\\\"shark_admin\\\",\\\"type\\\":\\\"verify\\\",\\\"subtype\\\":\\\"slide\\\"}\"}}");
+                        return;
+                    }
                     if ("broken_stream".equals(m)) {
                         writeResp(out, 200, "text/event-stream", ack(localId, "770009"));
                         return;
@@ -259,6 +269,70 @@ public final class DoubaoWorkGatewayHttpTest {
         @Override public Response serve(IHTTPSession s) { return inner.serve(s); }
         @Override protected boolean useGzipWhenAccepted(Response r) { return inner.useGzipWhenAccepted(r); }
         @Override public void close() { stop(); inner.retireForRestore(); }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void clearStaticRateCooldowns(GatewayServer target) throws Exception {
+        java.lang.reflect.Field f = GatewayServer.class.getDeclaredField("RESTS");
+        f.setAccessible(true);
+        ((java.util.concurrent.ConcurrentHashMap<String, long[]>) f.get(null)).clear();
+        java.lang.reflect.Method m = GatewayServer.class.getDeclaredMethod("clientRateCooldowns");
+        m.setAccessible(true);
+        ((java.util.Map<?, ?>) m.invoke(target)).clear();
+    }
+
+    private static void rotateGroupSwitchesAfterVerifyRetries() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger okHits = new java.util.concurrent.atomic.AtomicInteger();
+        com.sun.net.httpserver.HttpServer okServer = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        okServer.createContext("/v1/chat/completions", ex -> {
+            okHits.incrementAndGet();
+            byte[] bodyBytes = ex.getRequestBody().readAllBytes();
+            byte[] respBytes = ("{\"id\":\"ok1\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"m-ok\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"fallback ok\"},\"finish_reason\":\"stop\"}]}").getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, respBytes.length);
+            ex.getResponseBody().write(respBytes);
+            ex.close();
+        });
+        okServer.start();
+        Path tmp = Files.createTempDirectory("doubao-rotate-group-");
+        try (MockDoubao mock = new MockDoubao()) {
+            mock.chatMode = "captcha_403";
+            JSONObject cfg = new JSONObject()
+                    .put("server", new JSONObject().put("authKey", AUTH).put("port", 0))
+                    .put("setup", new JSONObject().put("done", true))
+                    .put("privacy", new JSONObject().put("enabled", false))
+                    .put("routing", new JSONObject().put("groupsEnabled", true))
+                    .put("failover", new JSONObject().put("enabled", true).put("maxTargets", 8))
+                    .put("providers", new JSONArray()
+                            .put(new JSONObject().put("id", "doubao-work").put("name", "豆包工作").put("protocol", "doubao-work")
+                                    .put("baseUrl", "https://www.doubao.com").put("enabled", true)
+                                    .put("models", new JSONArray().put("deepseek-v4-1-flash"))
+                                    .put("accounts", new JSONArray().put(new JSONObject().put("id", "acc-rot-db").put("name", "rot-db")
+                                            .put("cookie", COOKIE).put("token", COOKIE)))
+                                    .put("keys", new JSONArray()))
+                            .put(new JSONObject().put("id", "mock-ok").put("name", "mock-ok").put("protocol", "openai")
+                                    .put("baseUrl", "http://127.0.0.1:" + okServer.getAddress().getPort() + "/v1").put("enabled", true)
+                                    .put("models", new JSONArray().put("m-ok"))
+                                    .put("keys", new JSONArray().put("sk-test"))))
+                    .put("groups", new JSONArray().put(new JSONObject()
+                            .put("id", "g-rot").put("name", "g-rot").put("strategy", "rotate")
+                            .put("targets", new JSONArray().put("doubao-work/deepseek-v4-1-flash").put("mock-ok/m-ok"))));
+            try (Gateway gw = new Gateway(cfg, tmp, mock)) {
+                gw.inner.setDoubaoVerifyRetryDelaysForTests(new long[]{5L, 5L, 5L});
+                JSONObject r = httpJson(gw.getListeningPort(), "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "group/g-rot").put("stream", false)
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "rotate failover uniq"))).toString());
+                check(r.getInt("_status") == 200 && r.getString("_raw").contains("fallback ok"),
+                        "rotate group falls back to next target after doubao verify exhausted: " + r.getString("_raw"));
+                check(mock.chatCalls.get() == 4 && okHits.get() == 1,
+                        "doubao tried 4 times then switched once, doubaoCalls=" + mock.chatCalls.get() + " okHits=" + okHits.get());
+            } finally {
+                Files.deleteIfExists(tmp.resolve("config.json"));
+                Files.deleteIfExists(tmp);
+            }
+        } finally {
+            okServer.stop(0);
+        }
     }
 
     private static JSONObject quotaPayload(String route, boolean stream, String input) {
@@ -419,6 +493,7 @@ public final class DoubaoWorkGatewayHttpTest {
                             .put("models", new JSONArray()).put("accounts", new JSONArray()).put("keys", new JSONArray())));
             try (Gateway gw = new Gateway(initCfg, tmp, mock)) {
                 int port = gw.getListeningPort();
+                gw.inner.setDoubaoVerifyRetryDelaysForTests(new long[]{5L, 5L, 5L});
                 // 1. Reject cookie without sessionid
                 JSONObject badAdd = httpJson(port, "POST", "/api/auth/doubao-work/add",
                         new JSONObject().put("cookie", "ttwid=only").toString());
@@ -461,7 +536,8 @@ public final class DoubaoWorkGatewayHttpTest {
                 check(chat.getJSONObject("_json").getJSONObject("usage").getInt("prompt_tokens") == 2500, "real context_window_usage");
                 check(mock.lastChatBody.contains("\"need_create_conversation\":true"), "turn 1 creates conversation");
 
-                // 5b. An unscoped follow-up sends complete history in a new conversation
+                // 5b. Exact-history follow-up reuses upstream conversation (no delete-after-turn churn)
+                int deletesBeforeFollow = mock.deleteCalls.get();
                 JSONObject chat2 = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
                         .put("model", "doubao-work/deepseek-v4-1-flash")
                         .put("stream", false)
@@ -470,10 +546,17 @@ public final class DoubaoWorkGatewayHttpTest {
                                 .put(new JSONObject().put("role", "assistant").put("content", "答案是 2"))
                                 .put(new JSONObject().put("role", "user").put("content", "再加3"))).toString());
                 check(chat2.getInt("_status") == 200, "turn 2 chat 200");
-                check(mock.lastChatBody.contains("\"need_create_conversation\":true")
-                                && mock.lastChatBody.contains("\"last_message_index\":0")
-                                && mock.lastChatBody.contains("再加3") && mock.lastChatBody.contains("1+1=?"),
-                        "unscoped turn sends complete history");
+                check(mock.lastChatBody.contains("\"need_create_conversation\":false")
+                                && mock.lastChatBody.contains("再加3") && !mock.lastChatBody.contains("1+1=?"),
+                        "matching follow-up reuses conversation and sends only delta: " + mock.lastChatBody);
+                check(mock.deleteCalls.get() == deletesBeforeFollow, "reused healthy conversation not deleted");
+                // Unrelated first message never collides with cached conversation: creates a fresh one.
+                JSONObject chatUnrelated = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "doubao-work/deepseek-v4-1-flash")
+                        .put("stream", false)
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "换个全新话题abc"))).toString());
+                check(chatUnrelated.getInt("_status") == 200 && mock.lastChatBody.contains("\"need_create_conversation\":true"),
+                        "unrelated history starts a new conversation");
                 check(chat2.getJSONObject("_json").getJSONObject("usage").getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 0,
                         "fresh upstream conversation reports zero cached tokens");
 
@@ -604,30 +687,47 @@ public final class DoubaoWorkGatewayHttpTest {
                 check(anth.getInt("_status") == 200 && anth.getString("_raw").contains("答案是 2"), "/v1/messages works");
                 optionalToolsCompatibility(port, mock);
 
-                // 10. Captcha 710022004 triggers 5-min local cooldown (next call blocked locally without hitting upstream)
-                mock.chatMode = "captcha";
+                // 10a. Transient 710022004 HTTP 403 recovers silently via in-gateway retry (caller sees 200)
+                DoubaoWorkAuth.clearChallenge("10086001");
+                mock.captchaOnceLeft.set(2);
+                int beforeSilent = mock.chatCalls.get();
+                JSONObject silent = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
+                        .put("model", "doubao-work/deepseek-v4-1-flash")
+                        .put("stream", false)
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "transient test uniq"))).toString());
+                check(silent.getInt("_status") == 200 && silent.getString("_raw").contains("答案是"),
+                        "two transient 403s recovered silently to 200: " + silent.getString("_raw"));
+                check(mock.chatCalls.get() == beforeSilent + 3, "1 initial + 2 retries = 3 physical sends, got=" + (mock.chatCalls.get() - beforeSilent));
+                check(DoubaoWorkAuth.challengeLeft("10086001") == 0L, "silent recovery leaves no challenge cooldown");
+
+                // 10b. Persistent captcha retries 3 times then returns switchable 429 verification_required + 30s cooldown
+                mock.chatMode = "captcha_403";
+                DoubaoWorkAuth.clearChallenge("10086001");
                 int callsBefore = mock.chatCalls.get();
                 JSONObject cap1 = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
                         .put("model", "doubao-work/deepseek-v4-1-flash")
-                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"))).toString());
-                check(cap1.getInt("_status") == 403 && cap1.getString("_raw").contains("captcha_required"), "710022004 -> 403 captcha");
-                check(mock.chatCalls.get() == callsBefore + 1, "first hit reached upstream");
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "captcha test uniq"))).toString());
+                check(cap1.getInt("_status") == 429 && !cap1.getString("_raw").contains("手动发一句话"),
+                        "exhausted verify -> friendly 429 rate limit without manual-captcha prompt: " + cap1.getString("_raw"));
+                check(mock.chatCalls.get() == callsBefore + 4, "initial + 3 retries = 4 sends, actual=" + (mock.chatCalls.get() - callsBefore));
 
                 JSONObject cap2 = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
                         .put("model", "doubao-work/deepseek-v4-1-flash")
-                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"))).toString());
-                check(cap2.getInt("_status") == 403 && cap2.getString("_raw").contains("风控冷却中"), "second call blocked locally in cooldown");
-                check(mock.chatCalls.get() == callsBefore + 1, "cooldown did NOT hit upstream again");
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "another uniq prompt"))).toString());
+                check(cap2.getInt("_status") == 429 && mock.chatCalls.get() == callsBefore + 4,
+                        "second call blocked locally in 30s cooldown with 0 upstream sends: " + cap2.getString("_raw"));
 
                 // Clear cooldown and test 710012001 -> 401
                 DoubaoWorkAuth.clearChallenge("10086001");
+                clearStaticRateCooldowns(gw.inner);
                 mock.chatMode = "expired";
                 JSONObject exp = httpJson(port, "POST", "/v1/chat/completions", new JSONObject()
                         .put("model", "doubao-work/deepseek-v4-1-flash")
                         .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", "hi"))).toString());
-                check(exp.getInt("_status") == 401 && exp.getString("_raw").contains("sign_in_expired"), "710012001 -> 401");
+                check(exp.getInt("_status") == 401 && exp.getString("_raw").contains("sign_in_expired"), "710012001 -> 401, got=" + exp.getString("_raw"));
 
                 check(mock.checkinWriteCalls.get() == 0, "checkin write remained strictly 0 across entire test");
+                rotateGroupSwitchesAfterVerifyRetries();
                 System.out.println("DoubaoWorkGatewayHttpTest PASS");
             }
         } finally {

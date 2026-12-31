@@ -17,7 +17,8 @@ public final class DoubaoWorkAuth {
     public static final String FALLBACK_BOT = "7338286299411103781";
     public static final String CAMPAIGN_SCENE = "pc_incentive_task_mvp_v3";
     static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
-    static final long CHALLENGE_COOLDOWN_MS = 5 * 60 * 1000L;
+    /** 上游临时验证多为随机抽检，仅做 30 秒防连撞冷却；不再做 5 分钟长锁。 */
+    static final long CHALLENGE_COOLDOWN_MS = 30 * 1000L;
     private static final long PROBE_INTERVAL_MS = 30 * 1000L;
 
     public interface ConnectionFactory {
@@ -203,7 +204,8 @@ public final class DoubaoWorkAuth {
             String deviceId = account.optString("deviceId", webId);
             String teaUuid = account.optString("teaUuid", webId);
             String fp = account.optString("fingerprint", "");
-            String ttwid = account.optString("ttwid", "");
+            String cookieTtwid = parseCookieHeader(accountCookie(account)).get("ttwid");
+            String ttwid = (cookieTtwid != null && !cookieTtwid.isEmpty()) ? cookieTtwid : account.optString("ttwid", "");
             String country = account.optString("country", "");
             if (!webId.isEmpty()) q.put("web_id", webId);
             if (!deviceId.isEmpty()) q.put("device_id", deviceId);
@@ -239,8 +241,9 @@ public final class DoubaoWorkAuth {
         conn.setRequestProperty("Referer", BASE + "/");
         conn.setRequestProperty("User-Agent", UA);
         conn.setRequestProperty("Accept", accept == null ? "application/json" : accept);
+        conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
         conn.setRequestProperty("Accept-Encoding", "text/event-stream".equals(accept) ? "identity" : "gzip");
-        conn.setRequestProperty("Connection", "close");
+        conn.setRequestProperty("Connection", "keep-alive");
         String cookie = accountCookie(account);
         if (!cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
     }
